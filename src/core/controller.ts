@@ -10,6 +10,7 @@ import {
   beginStopping,
   bumpSpeechEpoch,
   canSpeakForSnapshot,
+  failCapture,
   finishAsr,
   initialVoiceState,
   markCaptureReady,
@@ -53,6 +54,7 @@ export interface VoiceHost {
   fillEditor(text: string): void;
   onStateChange(state: VoiceState): void;
   notify(message: string, level: 'info' | 'warning' | 'error'): void;
+  isBusy?(): boolean;
   beep?(): void;
 }
 
@@ -69,6 +71,7 @@ export interface VoiceControllerDeps {
 
 interface PendingAsrJob {
   readonly seq: number;
+  readonly generation: number;
   readonly pcm16: Uint8Array;
   readonly durationMs: number;
   readonly rms: number;
@@ -110,6 +113,7 @@ export class VoiceController {
   // Ordered ASR queue (INV-5)
   private nextUtteranceSeq = 0;
   private nextEmitSeq = 1;
+  private asrGeneration = 0;
   private activeAsrCount = 0;
   private readonly pendingAsrQueue: PendingAsrJob[] = [];
   private readonly completedAsr = new Map<number, CompletedAsrEntry | null>();
@@ -118,6 +122,7 @@ export class VoiceController {
   // VAD coalescing window
   private coalesceTexts: string[] = [];
   private coalesceDurationMs = 0;
+  private coalesceFirstAddedAtMs: number | null = null;
   private coalesceTimer: ReturnType<typeof setTimeout> | null = null;
 
   // Active speech pipeline cancellation (INV-2)
@@ -208,13 +213,13 @@ export class VoiceController {
       }
       this.replace(markCaptureReady(this.current, this.now()));
       if (this.settings.audio.beepOnReady) {
-        this.host.beep?.();
+        this.safeBeep();
       }
       this.armManualMaxTimers();
     } catch (err) {
       const msg = sanitizeErrorMessage(err instanceof Error ? err.message : String(err));
       this.replace(setLastError(stopManualRecording(this.current), msg));
-      this.host.notify(`Microphone start failed: ${msg}`, 'error');
+      this.safeNotify(`Microphone start failed: ${msg}`, 'error');
     }
   }
 
@@ -240,7 +245,7 @@ export class VoiceController {
 
     const durationMs = Math.round((pcm16.byteLength / 2 / CAPTURE_SAMPLE_RATE) * 1000);
     if (durationMs < this.settings.manual.minRecordingMs) {
-      this.host.notify(
+      this.safeNotify(
         `Recording too short (${String(durationMs)}ms < ${String(this.settings.manual.minRecordingMs)}ms); discarded.`,
         'info',
       );
@@ -249,7 +254,7 @@ export class VoiceController {
 
     const rms = computePcm16Rms(pcm16);
     if (rms < this.settings.asr.minRmsThreshold) {
-      this.host.notify(
+      this.safeNotify(
         `Recording too quiet (RMS=${rms.toFixed(4)} < ${String(this.settings.asr.minRmsThreshold)}); check microphone volume.`,
         'warning',
       );
@@ -272,17 +277,19 @@ export class VoiceController {
     this.manualFrames = [];
     this.replace(stopManualRecording(this.current));
     await this.media.stopCapture().catch(() => null);
-    this.host.notify('Voice recording cancelled.', 'info');
+    this.safeNotify('Voice recording cancelled.', 'info');
     return true;
   }
 
   async toggleMute(): Promise<void> {
     if (this.current.lifecycle !== 'active') return;
-    const wasMuted = this.current.capture === 'muted';
+    const shouldResumeCapture =
+      this.current.capture === 'muted' ||
+      (this.current.mode === 'vad' && this.current.capture === 'off');
     const next = toggleMuteState(this.current);
     this.replace(next);
 
-    if (!wasMuted) {
+    if (!shouldResumeCapture) {
       this.clearManualTimers();
       this.clearCoalesceTimer(true);
       this.manualFrames = [];
@@ -385,6 +392,8 @@ export class VoiceController {
     genSnapshot: number,
     epochSnapshot: number,
   ): Promise<void> {
+    // Ensure any previous in-flight speech is aborted before starting a new pipeline
+    this.abortSpeechInternal();
     const controller = new AbortController();
     this.speechAbort = controller;
 
@@ -460,7 +469,7 @@ export class VoiceController {
           ? err.message
           : sanitizeErrorMessage(err instanceof Error ? err.message : String(err));
       this.replace(setLastError(setSpeechState(this.current, 'idle'), 'tts failed'));
-      this.host.notify(`Voice playback skipped: ${message}`, 'warning');
+      this.safeNotify(`Voice playback skipped: ${message}`, 'warning');
     } finally {
       if (this.speechAbort === controller) {
         this.speechAbort = null;
@@ -482,6 +491,15 @@ export class VoiceController {
         this.vadEngine = this.createVadEngineFn(this.settings.vad.threshold);
         await this.vadEngine.init();
       }
+      if (
+        this.current.lifecycle !== 'active' ||
+        this.current.mode !== 'vad' ||
+        this.current.capture !== 'starting'
+      ) {
+        await this.teardownVadPipeline();
+        return;
+      }
+
       this.segmenter = new UtteranceSegmenter({
         duplex: this.settings.vad.duplex,
         threshold: this.settings.vad.threshold,
@@ -502,24 +520,32 @@ export class VoiceController {
         onOverload: () => {
           if (!overloadWarned) {
             overloadWarned = true;
-            this.host.notify('VAD frame queue overloaded; dropping oldest frames to keep latency low.', 'warning');
+            this.safeNotify('VAD frame queue overloaded; dropping oldest frames to keep latency low.', 'warning');
           }
         },
         onError: (err) => {
           const msg = sanitizeErrorMessage(err instanceof Error ? err.message : String(err));
           this.replace(setLastError(this.current, 'vad error'));
-          this.host.notify(`VAD error: ${msg}`, 'warning');
+          this.safeNotify(`VAD error: ${msg}`, 'warning');
         },
       });
 
       await this.media.startCapture();
-      if (this.current.lifecycle === 'active' && this.current.mode === 'vad' && this.current.capture === 'starting') {
-        this.replace(markCaptureReady(this.current, this.now()));
+      if (
+        this.current.lifecycle !== 'active' ||
+        this.current.mode !== 'vad' ||
+        this.current.capture !== 'starting'
+      ) {
+        await this.media.stopCapture().catch(() => null);
+        await this.teardownVadPipeline();
+        return;
       }
+      this.replace(markCaptureReady(this.current, this.now()));
     } catch (err) {
       const msg = sanitizeErrorMessage(err instanceof Error ? err.message : String(err));
-      this.replace(setLastError(this.current, msg));
-      this.host.notify(`Failed to start VAD listening: ${msg}`, 'error');
+      this.replace(failCapture(this.current, msg));
+      this.safeNotify(`Failed to start VAD listening: ${msg}`, 'error');
+      await this.media.stopCapture().catch(() => null);
       await this.teardownVadPipeline();
     }
   }
@@ -528,7 +554,7 @@ export class VoiceController {
     const queue = this.vadQueue;
     this.vadQueue = null;
     if (queue) {
-      await queue.flushAndClose();
+      await queue.discardAndClose();
     }
     this.segmenter?.reset();
     this.segmenter = null;
@@ -564,10 +590,21 @@ export class VoiceController {
         nowMs,
       });
       if (resetVad) this.vadEngine.reset();
+      this.maybeArmCoalesce();
       return;
     }
 
     const probability = await this.vadEngine.scoreFrame(frame);
+    if (
+      !this.vadEngine ||
+      !this.segmenter ||
+      this.current.lifecycle !== 'active' ||
+      this.current.mode !== 'vad' ||
+      this.current.capture !== 'listening'
+    ) {
+      return;
+    }
+
     const { events, resetVad } = this.segmenter.processFrame(frame, probability, {
       isPlaying,
       echoCooldownUntilMs: this.current.echoCooldownUntilMs,
@@ -588,6 +625,9 @@ export class VoiceController {
         this.enqueueAsrJob(ev.pcm16, ev.durationMs, rms, 'vad');
       }
     }
+
+    // Re-arm coalesce timer if a short blip or low-RMS utterance ended without enqueueing ASR
+    this.maybeArmCoalesce();
   }
 
   private enqueueAsrJob(
@@ -597,7 +637,8 @@ export class VoiceController {
     mode: InputMode,
   ): void {
     const seq = ++this.nextUtteranceSeq;
-    this.pendingAsrQueue.push({ seq, pcm16, durationMs, rms, mode });
+    const generation = this.asrGeneration;
+    this.pendingAsrQueue.push({ seq, generation, pcm16, durationMs, rms, mode });
     this.replace(beginAsr(this.current));
     this.pumpAsrQueue();
   }
@@ -624,6 +665,10 @@ export class VoiceController {
         signal: abort.signal,
       });
 
+      if (job.generation !== this.asrGeneration) {
+        return;
+      }
+
       if (abort.signal.aborted || this.current.lifecycle !== 'active') {
         this.completedAsr.set(job.seq, null);
         return;
@@ -638,7 +683,7 @@ export class VoiceController {
       });
 
       if (!checked.accepted && job.mode === 'manual') {
-        this.host.notify(
+        this.safeNotify(
           `No speakable transcript (${checked.reason ?? 'empty'}).`,
           'info',
         );
@@ -649,20 +694,32 @@ export class VoiceController {
         checked.accepted ? { text: checked.text, durationMs: job.durationMs, mode: job.mode } : null,
       );
     } catch (err) {
-      this.completedAsr.set(job.seq, null);
-      if (!abort.signal.aborted && this.current.lifecycle === 'active') {
-        const msg =
-          err instanceof ProviderError
-            ? err.message
-            : sanitizeErrorMessage(err instanceof Error ? err.message : String(err));
-        this.replace(setLastError(this.current, 'asr failed'));
-        this.host.notify(`Voice transcription failed: ${msg}`, 'warning');
+      if (job.generation === this.asrGeneration) {
+        this.completedAsr.set(job.seq, null);
+        if (!abort.signal.aborted && this.current.lifecycle === 'active') {
+          const msg =
+            err instanceof ProviderError
+              ? err.message
+              : sanitizeErrorMessage(err instanceof Error ? err.message : String(err));
+          this.replace(setLastError(this.current, 'asr failed'));
+          this.safeNotify(`Voice transcription failed: ${msg}`, 'warning');
+        }
       }
     } finally {
       this.asrAbortControllers.delete(abort);
-      this.activeAsrCount -= 1;
-      this.replace(finishAsr(this.current));
-      this.drainOrderedAsr();
+      this.activeAsrCount = Math.max(0, this.activeAsrCount - 1);
+      if (job.generation === this.asrGeneration) {
+        if (this.current.lifecycle === 'active') {
+          this.replace(finishAsr(this.current));
+        } else {
+          this.current = finishAsr(this.current);
+        }
+        try {
+          this.drainOrderedAsr();
+        } catch {
+          /* isolate host errors so queue pumping continues */
+        }
+      }
       this.pumpAsrQueue();
     }
   }
@@ -676,17 +733,45 @@ export class VoiceController {
       if (!entry || !entry.text || this.current.lifecycle !== 'active') continue;
 
       if (entry.mode === 'vad' && this.settings.vad.coalesceWindowMs > 0) {
+        if (this.coalesceTexts.length === 0) {
+          this.coalesceFirstAddedAtMs = this.now();
+        }
         this.coalesceTexts.push(entry.text);
         this.coalesceDurationMs += entry.durationMs;
 
         if (this.coalesceDurationMs >= this.settings.vad.maxUtteranceMs) {
           this.flushCoalescedVad();
-        } else if (!this.segmenter?.isSpeaking) {
-          this.armCoalesceTimer();
+        } else {
+          this.maybeArmCoalesce();
         }
       } else {
         this.dispatchTranscript(entry.text, entry.mode, entry.durationMs);
       }
+    }
+
+    // Even if the last drained ASR entry was empty/filtered/failed, re-arm coalesce for buffered text.
+    this.maybeArmCoalesce();
+  }
+
+  private maybeArmCoalesce(): void {
+    if (this.coalesceTexts.length === 0 || this.current.lifecycle !== 'active') return;
+    if (this.settings.vad.coalesceWindowMs <= 0) {
+      this.flushCoalescedVad();
+      return;
+    }
+    if (this.segmenter?.isSpeaking || this.current.asrInFlight > 0) return;
+
+    const maxWaitMs = this.settings.vad.coalesceWindowMs * 4;
+    if (
+      this.coalesceFirstAddedAtMs !== null &&
+      this.now() - this.coalesceFirstAddedAtMs >= maxWaitMs
+    ) {
+      this.flushCoalescedVad();
+      return;
+    }
+
+    if (!this.coalesceTimer) {
+      this.armCoalesceTimer();
     }
   }
 
@@ -694,11 +779,19 @@ export class VoiceController {
     this.clearCoalesceTimer(false);
     this.coalesceTimer = setTimeout(() => {
       this.coalesceTimer = null;
-      if (this.segmenter?.isSpeaking || this.current.asrInFlight > 0) {
-        // Still speaking or transcribing next chunk; wait for it to finish
+      if (this.coalesceTexts.length === 0 || this.current.lifecycle !== 'active') {
         return;
       }
-      this.flushCoalescedVad();
+      if (this.segmenter?.isSpeaking || this.current.asrInFlight > 0) {
+        // Still speaking or transcribing next chunk; re-arm as a safety net so text is never stranded
+        this.armCoalesceTimer();
+        return;
+      }
+      try {
+        this.flushCoalescedVad();
+      } catch {
+        /* isolate host dispatch errors inside timer callback */
+      }
     }, this.settings.vad.coalesceWindowMs);
   }
 
@@ -709,6 +802,7 @@ export class VoiceController {
     const durationMs = this.coalesceDurationMs;
     this.coalesceTexts = [];
     this.coalesceDurationMs = 0;
+    this.coalesceFirstAddedAtMs = null;
     if (merged && this.current.lifecycle === 'active') {
       this.dispatchTranscript(merged, 'vad', durationMs);
     }
@@ -722,25 +816,42 @@ export class VoiceController {
     if (dropPending) {
       this.coalesceTexts = [];
       this.coalesceDurationMs = 0;
+      this.coalesceFirstAddedAtMs = null;
     }
   }
 
   private dispatchTranscript(text: string, mode: InputMode, durationMs: number): void {
     const modeDispatch = mode === 'manual' ? this.settings.dispatchMode.manual : this.settings.dispatchMode.vad;
-    const busyEditor = this.current.agent === 'running' && this.settings.busyDelivery === 'editor';
+    let hostBusy = this.current.agent === 'running';
+    if (this.host.isBusy) {
+      try {
+        hostBusy = this.host.isBusy();
+      } catch {
+        hostBusy = this.current.agent === 'running';
+      }
+    }
+    const busyEditor = hostBusy && this.settings.busyDelivery === 'editor';
 
     if (modeDispatch === 'confirm' || busyEditor) {
-      this.host.fillEditor(text);
+      try {
+        this.host.fillEditor(text);
+      } catch {
+        /* isolate host errors */
+      }
       return;
     }
 
     // INV-1: Bind inputGeneration only on actual voice dispatch to Pi
     this.replace(noteVoiceDispatch(this.current, text));
-    this.host.sendVoiceMessage(text, {
-      busyDelivery: this.settings.busyDelivery,
-      mode,
-      durationMs,
-    });
+    try {
+      this.host.sendVoiceMessage(text, {
+        busyDelivery: this.settings.busyDelivery,
+        mode,
+        durationMs,
+      });
+    } catch {
+      /* isolate host errors */
+    }
   }
 
   private attachMediaListeners(): void {
@@ -759,8 +870,18 @@ export class VoiceController {
     });
     this.unsubMediaError = this.media.onError((message) => {
       if (this.current.lifecycle !== 'active') return;
-      this.replace(setLastError(this.current, 'audio error'));
-      this.host.notify(message, 'error');
+      this.clearManualTimers();
+      this.manualFrames = [];
+      if (
+        this.current.capture === 'starting' ||
+        this.current.capture === 'recording' ||
+        this.current.capture === 'listening'
+      ) {
+        this.replace(failCapture(this.current, 'audio error'));
+      } else {
+        this.replace(setLastError(this.current, 'audio error'));
+      }
+      this.safeNotify(message, 'error');
     });
   }
 
@@ -775,7 +896,7 @@ export class VoiceController {
     this.clearManualTimers();
     const maxMs = this.settings.manual.maxRecordingMs;
     this.manualMaxTimer = setTimeout(() => {
-      this.host.notify('Max recording duration reached; stopping and transcribing.', 'info');
+      this.safeNotify('Max recording duration reached; stopping and transcribing.', 'info');
       void this.stopManualAndTranscribe();
     }, maxMs);
     this.manualCountdownTimer = setInterval(() => {
@@ -784,7 +905,7 @@ export class VoiceController {
       }
       const remainingMs = maxMs - (this.now() - this.current.recordingStartedAtMs);
       if (remainingMs <= 10_000) {
-        this.host.onStateChange(this.current);
+        this.safeStateChange(this.current);
       }
     }, 1_000);
   }
@@ -801,16 +922,46 @@ export class VoiceController {
   }
 
   private abortAllAsr(): void {
+    this.asrGeneration += 1;
     this.pendingAsrQueue.length = 0;
     for (const ctrl of this.asrAbortControllers) {
       ctrl.abort();
     }
     this.asrAbortControllers.clear();
     this.completedAsr.clear();
+    this.nextEmitSeq = this.nextUtteranceSeq + 1;
   }
 
   private replace(next: VoiceState): void {
+    const wasInactive = this.current.lifecycle === 'inactive';
     this.current = next;
-    this.host.onStateChange(next);
+    // Never push stale updates to a host after stop() has already transitioned to inactive
+    if (wasInactive && next.lifecycle === 'inactive') return;
+    this.safeStateChange(next);
+  }
+
+  private safeStateChange(state: VoiceState): void {
+    try {
+      this.host.onStateChange(state);
+    } catch {
+      /* isolate host UI errors */
+    }
+  }
+
+  private safeNotify(message: string, level: 'info' | 'warning' | 'error'): void {
+    if (this.current.lifecycle === 'inactive') return;
+    try {
+      this.host.notify(message, level);
+    } catch {
+      /* isolate host UI errors */
+    }
+  }
+
+  private safeBeep(): void {
+    try {
+      this.host.beep?.();
+    } catch {
+      /* isolate host beep errors */
+    }
   }
 }

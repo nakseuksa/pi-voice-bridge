@@ -4,6 +4,8 @@ import {
   ProviderError,
   classifyHttpError,
   combineSignals,
+  fetchWithHeaderTimeout,
+  readWithIdleTimeout,
   responseToAsyncChunks,
   secureDownloadAudioStream,
   wrapFetchError,
@@ -32,6 +34,7 @@ export interface DashScopeClientConfig {
   readonly summarizerModel: string;
   readonly summarizerTimeoutMs: number;
   readonly summarizerMaxTokens: number;
+  readonly disableReasoning?: boolean;
   readonly ttsModel: string;
   readonly ttsStreaming: boolean;
   readonly ttsTimeoutMs: number;
@@ -142,53 +145,167 @@ function extractDashScopeAudioBase64(payload: unknown): string | undefined {
   return undefined;
 }
 
+function extractDashScopeSseError(
+  payload: unknown,
+  eventName: string,
+  provider: DashScopeProviderId,
+): ProviderError | null {
+  if (typeof payload !== 'object' || payload === null) {
+    if (eventName === 'error') {
+      return new ProviderError({
+        code: 'invalid_response',
+        provider,
+        message: `${provider} TTS SSE error event received.`,
+      });
+    }
+    return null;
+  }
+  const root = payload as Record<string, unknown>;
+  const codeField = typeof root.code === 'string' && root.code.trim().length > 0 ? root.code.trim() : undefined;
+  const msgField = typeof root.message === 'string' && root.message.trim().length > 0 ? root.message.trim() : undefined;
+
+  if (eventName !== 'error' && !codeField) {
+    return null;
+  }
+
+  const combined = [codeField, msgField].filter(Boolean).join(': ') || 'TTS SSE error';
+  const lower = combined.toLowerCase();
+  if (lower.includes('invalidapikey') || lower.includes('unauthorized') || lower.includes('accessdenied')) {
+    return new ProviderError({
+      code: 'auth',
+      provider,
+      message: `${provider} TTS authentication error: ${combined}`,
+    });
+  }
+  if (lower.includes('throttling') || lower.includes('quota') || lower.includes('ratelimit')) {
+    return new ProviderError({
+      code: 'rate_limited',
+      provider,
+      message: `${provider} TTS rate limited / quota error: ${combined}`,
+    });
+  }
+  return new ProviderError({
+    code: 'invalid_response',
+    provider,
+    message: `${provider} TTS error: ${combined}`,
+  });
+}
+
 async function* parseDashScopeSseAudioChunks(
   response: Response,
   provider: DashScopeProviderId,
   format: AudioFormat,
   signal: AbortSignal | undefined,
+  idleTimeoutMs: number,
   fetchImpl: FetchLike,
   lookupImpl: DnsLookupLike | undefined,
 ): AsyncIterable<Uint8Array> {
-  if (!response.body) return;
+  if (!response.body) {
+    throw new ProviderError({
+      code: 'invalid_response',
+      provider,
+      message: `${provider} TTS SSE response had an empty body.`,
+    });
+  }
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
+  let currentEvent = '';
   let fallbackUrl: string | undefined;
   let yieldedAny = false;
+  let finished = false;
+
+  const onAbort = () => {
+    void reader.cancel().catch(() => {});
+  };
+  signal?.addEventListener('abort', onAbort, { once: true });
+
+  const parseLine = (line: string): Uint8Array | null => {
+    const trimmed = line.trim();
+    if (trimmed === '') {
+      currentEvent = '';
+      return null;
+    }
+    if (trimmed.startsWith('event:')) {
+      currentEvent = trimmed.slice('event:'.length).trim().toLowerCase();
+      return null;
+    }
+    if (!trimmed.startsWith('data:')) return null;
+    const dataStr = trimmed.slice('data:'.length).trim();
+    if (!dataStr || dataStr === '[DONE]') return null;
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(dataStr);
+    } catch {
+      if (currentEvent === 'error') {
+        throw new ProviderError({
+          code: 'invalid_response',
+          provider,
+          message: `${provider} TTS SSE error: ${dataStr.slice(0, 300)}`,
+        });
+      }
+      return null;
+    }
+
+    const b64 = extractDashScopeAudioBase64(parsed);
+    const url = extractDashScopeAudioUrl(parsed);
+    if (!b64 && !url) {
+      const sseErr = extractDashScopeSseError(parsed, currentEvent, provider);
+      if (sseErr) throw sseErr;
+    }
+    if (url) fallbackUrl = url;
+    if (b64) {
+      yieldedAny = true;
+      return new Uint8Array(Buffer.from(b64, 'base64'));
+    }
+    return null;
+  };
 
   try {
     while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
+      if (signal?.aborted) break;
+      const { done, value } = await readWithIdleTimeout(
+        reader.read(),
+        idleTimeoutMs,
+        () => {
+          void reader.cancel().catch(() => {});
+        },
+        provider,
+      );
+      if (done) {
+        finished = true;
+        break;
+      }
       buffer += decoder.decode(value, { stream: true });
       const lines = buffer.split(/\r?\n/);
       buffer = lines.pop() ?? '';
 
       for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed.startsWith('data:')) continue;
-        const dataStr = trimmed.slice('data:'.length).trim();
-        if (!dataStr || dataStr === '[DONE]') continue;
+        const chunk = parseLine(line);
+        if (chunk) yield chunk;
+      }
+    }
 
-        let parsed: unknown;
-        try {
-          parsed = JSON.parse(dataStr);
-        } catch {
-          continue;
+    // Flush remaining UTF-8 bytes and any final unterminated SSE line
+    if (!signal?.aborted) {
+      buffer += decoder.decode();
+      if (buffer.length > 0) {
+        for (const line of buffer.split(/\r?\n/)) {
+          const chunk = parseLine(line);
+          if (chunk) yield chunk;
         }
-        const b64 = extractDashScopeAudioBase64(parsed);
-        if (b64) {
-          yieldedAny = true;
-          yield new Uint8Array(Buffer.from(b64, 'base64'));
-        }
-        const url = extractDashScopeAudioUrl(parsed);
-        if (url) fallbackUrl = url;
       }
     }
   } finally {
+    signal?.removeEventListener('abort', onAbort);
+    if (!finished) {
+      await reader.cancel().catch(() => {});
+    }
     reader.releaseLock();
   }
+
+  if (signal?.aborted) return;
 
   if (!yieldedAny && fallbackUrl) {
     const downloaded = await secureDownloadAudioStream(fallbackUrl, {
@@ -199,8 +316,17 @@ async function* parseDashScopeSseAudioChunks(
       ...(lookupImpl ? { lookupImpl } : {}),
     });
     for await (const chunk of downloaded.chunks) {
+      yieldedAny = true;
       yield chunk;
     }
+  }
+
+  if (!yieldedAny) {
+    throw new ProviderError({
+      code: 'invalid_response',
+      provider,
+      message: `${provider} TTS SSE stream ended without audio data.`,
+    });
   }
 }
 
@@ -295,6 +421,18 @@ export function createDashScopeSummarizerProvider(config: DashScopeClientConfig)
         ...(request.truncatedNotice !== undefined ? { truncatedNotice: request.truncatedNotice } : {}),
       });
 
+      const summaryBody: Record<string, unknown> = {
+        model: config.summarizerModel,
+        max_tokens: request.maxTokens ?? config.summarizerMaxTokens,
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: request.text },
+        ],
+      };
+      if (config.disableReasoning !== false) {
+        summaryBody.enable_thinking = false;
+      }
+
       const signal = combineSignals(request.signal, config.summarizerTimeoutMs);
       let res: Response;
       try {
@@ -304,15 +442,7 @@ export function createDashScopeSummarizerProvider(config: DashScopeClientConfig)
             Authorization: `Bearer ${config.apiKey}`,
             'Content-Type': 'application/json',
           },
-          body: JSON.stringify({
-            model: config.summarizerModel,
-            max_tokens: request.maxTokens ?? config.summarizerMaxTokens,
-            enable_thinking: false,
-            messages: [
-              { role: 'system', content: systemPrompt },
-              { role: 'user', content: request.text },
-            ],
-          }),
+          body: JSON.stringify(summaryBody),
           signal,
         });
       } catch (err) {
@@ -370,18 +500,22 @@ export function createDashScopeTtsProvider(config: DashScopeClientConfig): TtsPr
         headers['X-DashScope-SSE'] = 'enable';
       }
 
-      const signal = combineSignals(request.signal, config.ttsTimeoutMs);
       let res: Response;
       try {
-        res = await fetchImpl(`${rootUrl}/api/v1/services/audio/tts/SpeechSynthesizer`, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({
-            model: config.ttsModel,
-            input: inputPayload,
-          }),
-          signal,
-        });
+        res = await fetchWithHeaderTimeout(
+          fetchImpl,
+          `${rootUrl}/api/v1/services/audio/tts/SpeechSynthesizer`,
+          {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              model: config.ttsModel,
+              input: inputPayload,
+            }),
+          },
+          request.signal,
+          config.ttsTimeoutMs,
+        );
       } catch (err) {
         throw wrapFetchError(config.id, err, request.signal);
       }
@@ -398,7 +532,11 @@ export function createDashScopeTtsProvider(config: DashScopeClientConfig): TtsPr
         return {
           format: request.format,
           ...(request.format === 'pcm' ? { sampleRate: 24_000 } : {}),
-          chunks: responseToAsyncChunks(res),
+          chunks: responseToAsyncChunks(res, {
+            idleTimeoutMs: config.ttsTimeoutMs,
+            provider: config.id,
+            ...(request.signal ? { signal: request.signal } : {}),
+          }),
         };
       }
 
@@ -412,6 +550,7 @@ export function createDashScopeTtsProvider(config: DashScopeClientConfig): TtsPr
             config.id,
             request.format,
             request.signal,
+            config.ttsTimeoutMs,
             fetchImpl,
             config.lookupImpl,
           ),

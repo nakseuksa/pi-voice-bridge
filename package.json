@@ -39,7 +39,7 @@
     }
   },
   "dependencies": {
-    "@fluidinference/fluidvad": "latest"
+    "@fluidinference/fluidvad": "^0.2.0"
   },
   "devDependencies": {
     "@earendil-works/pi-coding-agent": "^1.7.0",

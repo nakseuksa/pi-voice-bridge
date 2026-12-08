@@ -1,5 +1,5 @@
 import { createFfmpegMedia, type AudioMedia } from '../audio/media.ts';
-import { loadMergedEnv } from '../config/env-file.ts';
+import { loadMergedEnv, sanitizeEnvForSubprocess } from '../config/env-file.ts';
 import {
   BUILTIN_ENDPOINTS,
   loadSettings,
@@ -29,11 +29,13 @@ export async function runVoiceDoctor(options?: {
   let ok = true;
 
   let env: Readonly<Record<string, string | undefined>>;
+  let loadedEnvKeys: readonly string[] = [];
   if (options?.env) {
     env = options.env;
   } else {
     const merged = await loadMergedEnv(process.env);
     env = merged.env;
+    loadedEnvKeys = merged.loadedKeys;
     const shownPaths = merged.loadedPaths.length > 0 ? merged.loadedPaths.join(', ') : merged.path;
     lines.push(
       `Env file: ${shownPaths} (${merged.loaded ? `loaded ${String(merged.loadedKeys.length)} key(s)` : 'not found'})`,
@@ -55,7 +57,7 @@ export async function runVoiceDoctor(options?: {
     createFfmpegMedia({
       captureCommand: settings.audio.captureCommand,
       playbackCommand: settings.audio.playbackCommand,
-      env,
+      env: sanitizeEnvForSubprocess(env, loadedEnvKeys),
     });
 
   try {
@@ -175,6 +177,14 @@ export async function runVoiceDoctor(options?: {
   lines.push(
     `Data flow: audio -> ${settings.asr.provider}; long reply -> ${settings.summarizer.provider} (redact=${String(settings.privacy.redactSecretsBeforeSummary)}); speech -> ${settings.tts.provider}`,
   );
+  if (
+    (settings.asr.provider === 'openrouter' || settings.tts.provider === 'openrouter') &&
+    (settings.privacy.openrouterDataCollection === 'deny' || settings.privacy.openrouterZdr)
+  ) {
+    lines.push(
+      '  [note] OpenRouter privacy routing (data_collection/zdr) applies to summarizer (/chat/completions) only, not audio ASR/TTS endpoints.',
+    );
+  }
 
   return { lines, ok };
 }

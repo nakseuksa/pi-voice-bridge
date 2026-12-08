@@ -4,6 +4,7 @@ import {
   SettingsSecurityError,
   loadSettings,
   saveSettings,
+  validateShortcut,
   type AudioProviderId,
   type SummarizerProviderId,
   type VoiceSettings,
@@ -41,7 +42,7 @@ export async function showVoiceSettingsPanel(
       { id: 'summarizer', label: `Summarizer: ${draft.summarizer.provider} / ${draft.summarizer.model} (bypass<=${String(draft.summarizer.bypassMaxChars)})` },
       { id: 'tts', label: `TTS: ${draft.tts.provider} / ${draft.tts.model} (voice=${draft.tts.voice ?? 'auto'}, fmt=${draft.tts.format})` },
       { id: 'vad', label: `VAD: duplex=${draft.vad.duplex}, threshold=${String(draft.vad.threshold)}, silence=${String(draft.vad.silenceDurationMs)}ms` },
-      { id: 'privacy', label: `Privacy: redact=${String(draft.privacy.redactSecretsBeforeSummary)}, OR data=${draft.privacy.openrouterDataCollection}` },
+      { id: 'privacy', label: `Privacy: redact=${String(draft.privacy.redactSecretsBeforeSummary)}, OR sum data=${draft.privacy.openrouterDataCollection}` },
       { id: 'style', label: `Voice instructions: ${draft.voiceInstructions.slice(0, 40) || '(default)'}` },
       { id: 'save', label: dirty ? 'Save settings' : 'Save settings (no changes)' },
       { id: 'cancel', label: 'Cancel' },
@@ -99,9 +100,14 @@ export async function showVoiceSettingsPanel(
 
     if (selected === 'shortcut') {
       const nextKey = await ui.input('Shortcut key (e.g. alt+m or f2)', draft.shortcut);
-      if (nextKey && nextKey.trim()) {
-        draft = { ...draft, shortcut: nextKey.trim().toLowerCase() };
-        dirty = true;
+      if (nextKey !== undefined && nextKey.trim()) {
+        const checked = validateShortcut(nextKey);
+        if (!checked.ok) {
+          ui.notify(`Invalid shortcut "${nextKey.trim()}": ${checked.reason}.`, 'warning');
+        } else {
+          draft = { ...draft, shortcut: checked.shortcut };
+          dirty = true;
+        }
       }
       continue;
     }
@@ -245,20 +251,36 @@ export async function showVoiceSettingsPanel(
     }
 
     if (selected === 'privacy') {
-      const redact = await ui.confirm(
-        'Secret redaction',
-        'Redact API keys / tokens from Pi replies before sending to summarizer/TTS?',
+      const redactChoice = await ui.select(
+        'Redact API keys / tokens before sending Pi replies to summarizer/TTS?',
+        ['enabled (recommended)', 'disabled'],
       );
-      const dataCol = await ui.select('OpenRouter data_collection', ['deny', 'allow']);
-      draft = {
-        ...draft,
-        privacy: {
-          ...draft.privacy,
-          redactSecretsBeforeSummary: redact,
-          openrouterDataCollection: dataCol === 'allow' ? 'allow' : 'deny',
-        },
-      };
-      dirty = true;
+      if (!redactChoice) {
+        continue;
+      }
+      const nextRedact = redactChoice.startsWith('enabled');
+      const dataCol = await ui.select(
+        'OpenRouter data_collection (applies to summarizer only)',
+        ['deny', 'allow'],
+      );
+      const nextDataCol =
+        dataCol === 'allow' || dataCol === 'deny'
+          ? dataCol
+          : draft.privacy.openrouterDataCollection;
+      if (
+        nextRedact !== draft.privacy.redactSecretsBeforeSummary ||
+        nextDataCol !== draft.privacy.openrouterDataCollection
+      ) {
+        draft = {
+          ...draft,
+          privacy: {
+            ...draft.privacy,
+            redactSecretsBeforeSummary: nextRedact,
+            openrouterDataCollection: nextDataCol,
+          },
+        };
+        dirty = true;
+      }
       continue;
     }
 
@@ -272,8 +294,9 @@ export async function showVoiceSettingsPanel(
     }
 
     if (selected === 'save') {
+      let savedSettings: VoiceSettings;
       try {
-        await saveSettings(draft, settingsPath);
+        savedSettings = await saveSettings(draft, settingsPath);
       } catch (err) {
         if (err instanceof SettingsSecurityError) {
           const strip = await ui.confirm(
@@ -281,16 +304,16 @@ export async function showVoiceSettingsPanel(
             `${err.message}\n\nStrip sensitive fields and save the remaining preferences?`,
           );
           if (!strip) continue;
-          await saveSettings(draft, settingsPath, { stripSecrets: true });
+          savedSettings = await saveSettings(draft, settingsPath, { stripSecrets: true });
         } else {
           ui.notify(err instanceof Error ? err.message : String(err), 'error');
           continue;
         }
       }
 
-      const shortcutChanged = draft.shortcut !== originalShortcut;
+      const shortcutChanged = savedSettings.shortcut !== originalShortcut;
       if (shortcutChanged) {
-        ui.notify(`Shortcut updated to "${draft.shortcut}". Run /reload for the new keybinding to take effect.`, 'info');
+        ui.notify(`Shortcut updated to "${savedSettings.shortcut}". Run /reload for the new keybinding to take effect.`, 'info');
       }
       let restart = false;
       if (options?.sessionLive) {
@@ -299,7 +322,7 @@ export async function showVoiceSettingsPanel(
           'Apply the saved voice settings by restarting the current session now?',
         );
       }
-      return { saved: true, restart, shortcutChanged, settings: draft };
+      return { saved: true, restart, shortcutChanged, settings: savedSettings };
     }
   }
 }

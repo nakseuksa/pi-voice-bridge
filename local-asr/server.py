@@ -18,16 +18,25 @@ Endpoints:
   POST /v1/audio/transcriptions   (multipart/form-data: file, model, language)
 
 Environment variables:
-  LOCAL_ASR_MODEL       sense-voice-small (default) | paraformer-bilingual
-  LOCAL_ASR_HOST        127.0.0.1 (default; loopback only)
-  LOCAL_ASR_PORT        8787 (default)
-  LOCAL_ASR_THREADS     4 (default; sweet spot for 8-core Zen 3 CPUs)
-  LOCAL_ASR_CACHE_DIR   ~/.cache/pi-voice-bridge/models (default)
-  LOCAL_ASR_MODEL_URL   optional mirror URL override for the .tar.bz2 archive
+  LOCAL_ASR_MODEL            sense-voice-small (default) | paraformer-bilingual
+  LOCAL_ASR_HOST             127.0.0.1 (default; loopback only)
+  LOCAL_ASR_PORT             8787 (default)
+  LOCAL_ASR_THREADS          4 (default; sweet spot for 8-core Zen 3 CPUs)
+  LOCAL_ASR_CACHE_DIR        ~/.cache/pi-voice-bridge/models (default)
+  LOCAL_ASR_MODEL_URL        optional mirror URL override for the .tar.bz2 archive
+  LOCAL_ASR_MODEL_SHA256     optional SHA-256 hex digest to verify downloaded archive
+  LOCAL_ASR_API_KEY          optional Bearer token required on /v1/audio/transcriptions
+  LOCAL_ASR_MAX_UPLOAD_BYTES max WAV upload size in bytes (default: 26214400 = 25 MB)
+
+Note: SenseVoice runs multilingual auto-detection (zh/en/ja/ko/yue) fixed at recognizer
+load time; per-request `language` form values are logged and echoed in `verbose_json`
+for OpenAI API compatibility.
 """
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import io
 import os
 import re
@@ -43,7 +52,7 @@ from typing import Any
 import numpy as np
 import sherpa_onnx
 import uvicorn
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
 
 MODEL_SPECS: dict[str, dict[str, str]] = {
     "sense-voice-small": {
@@ -111,12 +120,42 @@ def ensure_model_downloaded(model_key: str) -> tuple[Path, dict[str, str]]:
         if part_path.exists():
             part_path.unlink(missing_ok=True)
 
+    expected_sha256 = os.environ.get("LOCAL_ASR_MODEL_SHA256", "").strip().lower()
+    if expected_sha256:
+        digest = hashlib.sha256()
+        with archive_path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                digest.update(chunk)
+        actual_sha256 = digest.hexdigest()
+        if not hmac.compare_digest(actual_sha256, expected_sha256):
+            archive_path.unlink(missing_ok=True)
+            raise RuntimeError(
+                f"Downloaded archive SHA-256 mismatch: expected {expected_sha256}, got {actual_sha256}"
+            )
+
     print(f"[local-asr] Downloaded in {time.perf_counter() - t0:.1f}s. Extracting...", flush=True)
-    with tarfile.open(archive_path, "r:bz2") as tar:
-        tar.extractall(path=cache_dir, filter="data")
+    _safe_extract_tar_bz2(archive_path, cache_dir)
     archive_path.unlink(missing_ok=True)
     print(f"[local-asr] Model ready at {model_dir}", flush=True)
     return model_dir, spec
+
+
+def _safe_extract_tar_bz2(archive_path: Path, dest_dir: Path) -> None:
+    resolved_dest = dest_dir.resolve()
+    with tarfile.open(archive_path, "r:bz2") as tar:
+        if hasattr(tarfile, "data_filter"):
+            tar.extractall(path=dest_dir, filter="data")
+            return
+        # Safe fallback for unpatched Python 3.10.0..3.10.11 / 3.11.0..3.11.3 lacking PEP 706 filter="data"
+        safe_members: list[tarfile.TarInfo] = []
+        for member in tar.getmembers():
+            if member.issym() or member.islnk() or member.isdev():
+                raise RuntimeError(f"Refusing unsafe tar member: {member.name}")
+            target = (resolved_dest / member.name).resolve()
+            if target != resolved_dest and not target.is_relative_to(resolved_dest):
+                raise RuntimeError(f"Refusing path traversal in tar archive: {member.name}")
+            safe_members.append(member)
+        tar.extractall(path=dest_dir, members=safe_members)
 
 
 def load_recognizer(model_key: str, num_threads: int) -> sherpa_onnx.OfflineRecognizer:
@@ -172,6 +211,9 @@ MODEL_KEY = os.environ.get("LOCAL_ASR_MODEL", "sense-voice-small").strip() or "s
 NUM_THREADS = max(1, int(os.environ.get("LOCAL_ASR_THREADS", "4")))
 HOST = os.environ.get("LOCAL_ASR_HOST", "127.0.0.1").strip() or "127.0.0.1"
 PORT = int(os.environ.get("LOCAL_ASR_PORT", "8787"))
+API_KEY = os.environ.get("LOCAL_ASR_API_KEY", "").strip()
+MAX_UPLOAD_BYTES = max(1024, int(os.environ.get("LOCAL_ASR_MAX_UPLOAD_BYTES", str(25 * 1024 * 1024))))
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 RECOGNIZER: sherpa_onnx.OfflineRecognizer | None = None
 DECODE_LOCK = threading.Lock()
@@ -182,6 +224,11 @@ app = FastAPI(title="pi-voice-bridge local ASR", version="0.1.0")
 @app.on_event("startup")
 def _startup() -> None:
     global RECOGNIZER
+    if HOST.lower() not in LOOPBACK_HOSTS and not API_KEY:
+        print(
+            f"[local-asr] WARNING: Binding to non-loopback host {HOST} without LOCAL_ASR_API_KEY authentication!",
+            flush=True,
+        )
     RECOGNIZER = load_recognizer(MODEL_KEY, NUM_THREADS)
 
 
@@ -204,16 +251,27 @@ def list_models() -> dict[str, Any]:
 
 
 @app.post("/v1/audio/transcriptions")
-async def transcribe(
+def transcribe(
     file: UploadFile = File(...),
     model: str = Form(default=MODEL_KEY),
     language: str | None = Form(default=None),
     response_format: str = Form(default="json"),
+    authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
+    if API_KEY:
+        expected = f"Bearer {API_KEY}"
+        if not authorization or not hmac.compare_digest(authorization.strip(), expected):
+            raise HTTPException(status_code=401, detail="Unauthorized")
+
     if RECOGNIZER is None:
         raise HTTPException(status_code=503, detail="Model not initialized yet")
 
-    raw_bytes = await file.read()
+    raw_bytes = file.file.read(MAX_UPLOAD_BYTES + 1)
+    if len(raw_bytes) > MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Audio upload exceeds {MAX_UPLOAD_BYTES} byte limit",
+        )
     if not raw_bytes:
         return {"text": ""}
 

@@ -122,9 +122,23 @@ export function stopManualRecording(state: VoiceState): VoiceState {
   };
 }
 
+/**
+ * Transitions capture back to 'off' after a capture start failure or unexpected capture exit,
+ * so the status badge surfaces `lastError` instead of sticking on '… mic' / '● rec' / '🎙 vad'.
+ */
+export function failCapture(state: VoiceState, error: string): VoiceState {
+  if (state.lifecycle !== 'active') return state;
+  return {
+    ...state,
+    capture: 'off',
+    recordingStartedAtMs: null,
+    lastError: error,
+  };
+}
+
 export function toggleMuteState(state: VoiceState): VoiceState {
   if (state.lifecycle !== 'active') return state;
-  if (state.capture === 'muted') {
+  if (state.capture === 'muted' || (state.mode === 'vad' && state.capture === 'off')) {
     return {
       ...state,
       capture: state.mode === 'vad' ? 'starting' : 'off',

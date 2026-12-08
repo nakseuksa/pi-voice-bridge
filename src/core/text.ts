@@ -79,10 +79,17 @@ export function redactSecrets(text: string): string {
   return text
     .replace(/-----BEGIN [A-Z0-9 ]+ PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]+ PRIVATE KEY-----/g, '[已隐藏私钥]')
     .replace(/\bBearer\s+[A-Za-z0-9._~+/-]{8,}=*/gi, 'Bearer [已隐藏凭证]')
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, '[已隐藏令牌]')
     .replace(/\b(sk-(?:proj-|or-|sp-)?[A-Za-z0-9_-]{8,})\b/g, '[已隐藏密钥]')
+    .replace(/\b((?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,})\b/g, '[已隐藏密钥]')
+    .replace(/\bAIza[0-9A-Za-z_-]{35}\b/g, '[已隐藏密钥]')
     .replace(/\bAKIA[0-9A-Z]{16}\b/g, '[已隐藏密钥]')
-    .replace(/\b(gh[pousr]_[A-Za-z0-9_]{16,})\b/g, '[已隐藏令牌]')
-    .replace(/\b(xox[baprs]-[A-Za-z0-9-]{10,})\b/g, '[已隐藏令牌]')
+    .replace(/\b(gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{20,})\b/g, '[已隐藏令牌]')
+    .replace(/\b((?:xox[bapre]|xapp)-[A-Za-z0-9-]{10,})\b/g, '[已隐藏令牌]')
+    .replace(
+      /\b([A-Z][A-Z0-9_]*(?:API_KEY|SECRET_KEY|ACCESS_TOKEN|AUTH_TOKEN|PRIVATE_KEY|PASSWORD))\s*=\s*["']?[^\s"']{8,}["']?/g,
+      '$1=[已隐藏密钥]',
+    )
     .replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^/\s:@]+):([^/\s@]+)@/g, '$1[已隐藏凭证]@');
 }
 
@@ -103,8 +110,10 @@ function stripInlineMarkdown(text: string): string {
     .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
     .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
     .replace(/`([^`]+)`/g, '$1')
-    .replace(/(\*\*|__)(.*?)\1/g, '$2')
-    .replace(/(\*|_)(.*?)\1/g, '$2')
+    .replace(/\*\*(?!\s)(.+?)(?<!\s)\*\*/g, '$1')
+    .replace(/(?<![\w])__(?!\s)(.+?)(?<!\s)__(?![\w])/g, '$1')
+    .replace(/(?<!\*)\*(?!\s)(.+?)(?<!\s)\*(?!\*)/g, '$1')
+    .replace(/(?<![\w_])_(?!\s)(.+?)(?<!\s)_(?![\w_])/g, '$1')
     .replace(/~~(.*?)~~/g, '$1')
     .replace(/^\s{0,3}#{1,6}\s+/gm, '')
     .replace(/^\s*>\s?/gm, '')

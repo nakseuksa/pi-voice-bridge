@@ -199,12 +199,20 @@ export function createFfmpegMedia(options: FfmpegMediaOptions = {}): AudioMedia 
 
   const events = new EventEmitter();
   const activeChildren = new Set<ChildProcess>();
-  const chunker = new FrameChunker(CAPTURE_FRAME_BYTES);
+
+  interface CaptureSession {
+    readonly child: ChildProcess;
+    readonly chunker: FrameChunker;
+    stopping: boolean;
+  }
 
   let cachedBackend: 'pulse' | 'alsa' | 'avfoundation' | 'custom' | null =
     options.captureCommand && options.captureCommand.length > 0 ? 'custom' : null;
-  let captureChild: ChildProcess | null = null;
-  let captureStopping = false;
+  let activeCapture: CaptureSession | null = null;
+  let startingCapture: CaptureSession | null = null;
+  let pendingCaptureStart: Promise<void> | null = null;
+  let pendingCaptureStop: Promise<Uint8Array | null> | null = null;
+  let captureStartCancelled = false;
   let playbackChild: ChildProcess | null = null;
   let playbackAborted = false;
   let closed = false;
@@ -244,8 +252,112 @@ export function createFfmpegMedia(options: FfmpegMediaOptions = {}): AudioMedia 
     return defaultPlaybackCommand();
   }
 
-  function spawnCaptureOnce(command: readonly string[]): Promise<{ readonly child: ChildProcess; readonly firstFrameMs: number }> {
+  function stopCaptureSession(session: CaptureSession): Promise<Uint8Array | null> {
+    session.stopping = true;
+    const { child, chunker } = session;
+
+    const stdoutEnded = new Promise<void>((resolve) => {
+      if (
+        !child.stdout ||
+        child.stdout.readableEnded ||
+        child.stdout.destroyed ||
+        child.stdout.closed
+      ) {
+        resolve();
+        return;
+      }
+      const done = () => {
+        child.stdout?.off('end', done);
+        child.stdout?.off('close', done);
+        child.stdout?.off('error', done);
+        resolve();
+      };
+      child.stdout.once('end', done);
+      child.stdout.once('close', done);
+      child.stdout.once('error', done);
+    });
+
+    const childClosed = new Promise<void>((resolve) => {
+      if (child.exitCode !== null || child.signalCode !== null) {
+        resolve();
+        return;
+      }
+      const done = () => {
+        child.off('close', done);
+        child.off('error', done);
+        resolve();
+      };
+      child.once('close', done);
+      child.once('error', done);
+    });
+
+    try {
+      child.kill('SIGINT');
+    } catch {
+      /* already exited */
+    }
+
+    const termTimer = setTimeout(() => {
+      try {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill('SIGTERM');
+        }
+      } catch {
+        /* ignore */
+      }
+    }, stopGraceMs);
+    termTimer.unref?.();
+
+    const killTimer = setTimeout(() => {
+      try {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill('SIGKILL');
+        }
+      } catch {
+        /* ignore */
+      }
+    }, stopGraceMs + 500);
+    killTimer.unref?.();
+
+    let safetyTimer: ReturnType<typeof setTimeout> | null = null;
+    const safetyPromise = new Promise<void>((resolve) => {
+      safetyTimer = setTimeout(() => {
+        try {
+          child.stdout?.destroy();
+        } catch {
+          /* ignore */
+        }
+        try {
+          if (child.exitCode === null && child.signalCode === null) {
+            child.kill('SIGKILL');
+          }
+        } catch {
+          /* ignore */
+        }
+        resolve();
+      }, stopGraceMs + 1_500);
+      safetyTimer.unref?.();
+    });
+
+    return Promise.race([Promise.all([stdoutEnded, childClosed]).then(() => undefined), safetyPromise]).then(() => {
+      clearTimeout(termTimer);
+      clearTimeout(killTimer);
+      if (safetyTimer) clearTimeout(safetyTimer);
+      activeChildren.delete(child);
+      if (activeCapture === session) activeCapture = null;
+      if (startingCapture === session) startingCapture = null;
+      return chunker.flush();
+    });
+  }
+
+  function spawnCaptureOnce(
+    command: readonly string[],
+  ): Promise<{ readonly session: CaptureSession; readonly firstFrameMs: number } | null> {
     return new Promise((resolve, reject) => {
+      if (closed || captureStartCancelled) {
+        resolve(null);
+        return;
+      }
       const [bin, ...args] = command;
       if (!bin) {
         reject(new Error('Capture command is empty.'));
@@ -261,7 +373,14 @@ export function createFfmpegMedia(options: FfmpegMediaOptions = {}): AudioMedia 
         stdio: ['ignore', 'pipe', 'pipe'],
         env: env as NodeJS.ProcessEnv,
       });
+      const session: CaptureSession = {
+        child,
+        chunker: new FrameChunker(CAPTURE_FRAME_BYTES),
+        stopping: false,
+      };
       activeChildren.add(child);
+      startingCapture = session;
+
       const startedAt = Date.now();
       let gotFirstFrame = false;
       let settled = false;
@@ -270,6 +389,8 @@ export function createFfmpegMedia(options: FfmpegMediaOptions = {}): AudioMedia 
       const startupTimer = setTimeout(() => {
         if (settled) return;
         settled = true;
+        session.stopping = true;
+        if (startingCapture === session) startingCapture = null;
         try {
           child.kill('SIGKILL');
         } catch {
@@ -294,42 +415,64 @@ export function createFfmpegMedia(options: FfmpegMediaOptions = {}): AudioMedia 
           if (!settled) {
             settled = true;
             clearTimeout(startupTimer);
-            resolve({ child, firstFrameMs: Date.now() - startedAt });
+            if (startingCapture === session) startingCapture = null;
+            if (closed || captureStartCancelled || session.stopping) {
+              resolve({ session, firstFrameMs: Date.now() - startedAt });
+              return;
+            }
+            resolve({ session, firstFrameMs: Date.now() - startedAt });
           }
         }
-        chunker.push(chunk, (frame) => {
+        if (session.stopping && activeCapture !== session) return;
+        session.chunker.push(chunk, (frame) => {
           events.emit('capture', frame);
         });
       });
 
       child.once('error', (err) => {
         activeChildren.delete(child);
+        if (activeCapture === session) activeCapture = null;
+        if (startingCapture === session) startingCapture = null;
         if (!settled) {
           settled = true;
           clearTimeout(startupTimer);
+          if (session.stopping || captureStartCancelled || closed) {
+            resolve(null);
+            return;
+          }
           reject(err);
           return;
         }
-        if (!captureStopping && !closed) {
+        if (!session.stopping && !closed) {
           events.emit('error', `Audio capture error: ${err.message}`);
         }
       });
 
-      child.once('close', (code) => {
+      child.once('close', (code, exitSignal) => {
         activeChildren.delete(child);
-        if (captureChild === child) captureChild = null;
+        if (activeCapture === session) activeCapture = null;
+        if (startingCapture === session) startingCapture = null;
         const elapsed = Date.now() - startedAt;
         if (!settled) {
           settled = true;
           clearTimeout(startupTimer);
-          const detail = stderrBuf.trim() || `exit code ${String(code)}`;
+          if (session.stopping || captureStartCancelled || closed) {
+            resolve(null);
+            return;
+          }
+          const detail = stderrBuf.trim() || (exitSignal ? `signal ${exitSignal}` : `exit code ${String(code)}`);
           const err = new Error(`Audio capture exited before producing audio (${String(elapsed)}ms): ${detail}`);
           (err as Error & { earlyExitMs?: number }).earlyExitMs = elapsed;
           reject(err);
           return;
         }
-        if (!captureStopping && !closed && code !== 0 && code !== null) {
-          events.emit('error', `Audio capture exited unexpectedly (${String(code)}): ${stderrBuf.trim()}`);
+        if (!session.stopping && !closed) {
+          const reason = exitSignal ? `signal ${exitSignal}` : `exit code ${String(code)}`;
+          const detail = stderrBuf.trim();
+          events.emit(
+            'error',
+            `Audio capture exited unexpectedly (${reason})${detail ? `: ${detail}` : ''}`,
+          );
         }
       });
     });
@@ -337,90 +480,94 @@ export function createFfmpegMedia(options: FfmpegMediaOptions = {}): AudioMedia 
 
   async function startCapture(): Promise<void> {
     if (closed) throw new Error('AudioMedia is closed.');
-    if (captureChild) return;
+    if (activeCapture) return;
+    if (pendingCaptureStart) {
+      await pendingCaptureStart;
+      return;
+    }
 
-    captureStopping = false;
-    chunker.reset();
-    const backend = await resolveBackend();
-    const command = buildCaptureCommand(backend);
+    const startTask = (async () => {
+      if (pendingCaptureStop) {
+        await pendingCaptureStop.catch(() => null);
+      }
+      if (closed) throw new Error('AudioMedia is closed.');
+      if (activeCapture) return;
 
-    try {
-      const { child } = await spawnCaptureOnce(command);
-      captureChild = child;
-    } catch (err) {
-      // Linux first-capture fallback: if pulse exits non-zero within 500ms before first frame, retry ALSA and cache.
-      const earlyExitMs = (err as { earlyExitMs?: number } | undefined)?.earlyExitMs;
-      if (
-        platform === 'linux' &&
-        backend === 'pulse' &&
-        earlyExitMs !== undefined &&
-        earlyExitMs <= pulseFallbackWindowMs
-      ) {
-        cachedBackend = 'alsa';
-        chunker.reset();
-        const alsaCommand = buildCaptureCommand('alsa');
-        const { child } = await spawnCaptureOnce(alsaCommand);
-        captureChild = child;
+      captureStartCancelled = false;
+      const backend = await resolveBackend();
+      if (closed || captureStartCancelled) return;
+      const command = buildCaptureCommand(backend);
+
+      let started: { readonly session: CaptureSession; readonly firstFrameMs: number } | null;
+      try {
+        started = await spawnCaptureOnce(command);
+      } catch (err) {
+        if (closed || captureStartCancelled) return;
+        // Linux first-capture fallback: if pulse exits non-zero within 500ms before first frame, retry ALSA and cache.
+        const earlyExitMs = (err as { earlyExitMs?: number } | undefined)?.earlyExitMs;
+        if (
+          platform === 'linux' &&
+          backend === 'pulse' &&
+          earlyExitMs !== undefined &&
+          earlyExitMs <= pulseFallbackWindowMs
+        ) {
+          cachedBackend = 'alsa';
+          const alsaCommand = buildCaptureCommand('alsa');
+          started = await spawnCaptureOnce(alsaCommand);
+        } else {
+          throw err;
+        }
+      }
+
+      if (!started) return;
+      if (closed || captureStartCancelled || started.session.stopping) {
+        await stopCaptureSession(started.session);
         return;
       }
-      throw err;
-    }
+      activeCapture = started.session;
+    })();
+
+    pendingCaptureStart = startTask.finally(() => {
+      if (pendingCaptureStart === startTask) pendingCaptureStart = null;
+    });
+    await pendingCaptureStart;
   }
 
   async function stopCapture(): Promise<Uint8Array | null> {
-    const child = captureChild;
-    if (!child) {
-      return chunker.flush();
-    }
-    captureStopping = true;
-    captureChild = null;
+    captureStartCancelled = true;
 
-    const stdoutEnded = new Promise<void>((resolve) => {
-      if (!child.stdout || child.stdout.readableEnded) {
-        resolve();
-        return;
-      }
-      child.stdout.once('end', () => resolve());
-      child.stdout.once('close', () => resolve());
-    });
-
-    const childClosed = new Promise<void>((resolve) => {
-      if (child.exitCode !== null || child.signalCode !== null) {
-        resolve();
-        return;
-      }
-      child.once('close', () => resolve());
-    });
-
-    try {
-      child.kill('SIGINT');
-    } catch {
-      /* already exited */
+    // If a capture child is still starting up, escalate stop signals via stopCaptureSession
+    let inflightStop: Promise<Uint8Array | null> | null = null;
+    if (startingCapture) {
+      const inflight = startingCapture;
+      startingCapture = null;
+      inflightStop = stopCaptureSession(inflight);
     }
 
-    const termTimer = setTimeout(() => {
-      try {
-        child.kill('SIGTERM');
-      } catch {
-        /* ignore */
-      }
-    }, stopGraceMs);
+    if (pendingCaptureStart) {
+      await pendingCaptureStart.catch(() => {});
+    }
 
-    const killTimer = setTimeout(() => {
-      try {
-        child.kill('SIGKILL');
-      } catch {
-        /* ignore */
-      }
-    }, stopGraceMs + 500);
+    if (inflightStop) {
+      const tail = await inflightStop.catch(() => null);
+      if (!activeCapture) return tail;
+    }
 
-    await Promise.all([stdoutEnded, childClosed]);
-    clearTimeout(termTimer);
-    clearTimeout(killTimer);
-    activeChildren.delete(child);
-    captureStopping = false;
+    if (pendingCaptureStop) {
+      return pendingCaptureStop;
+    }
 
-    return chunker.flush();
+    const session = activeCapture;
+    activeCapture = null;
+    if (!session) {
+      return null;
+    }
+
+    const stopTask = stopCaptureSession(session);
+    pendingCaptureStop = stopTask.finally(() => {
+      if (pendingCaptureStop === stopTask) pendingCaptureStop = null;
+    });
+    return pendingCaptureStop;
   }
 
   function clearPlayback(): void {
@@ -508,6 +655,37 @@ export function createFfmpegMedia(options: FfmpegMediaOptions = {}): AudioMedia 
         });
       },
     );
+    // Prevent unhandled promise rejection if playStream exits early via exception before awaiting childClosed
+    childClosed.catch(() => {});
+
+    const terminateChild = () => {
+      if (playbackChild === child) {
+        clearPlayback();
+        return;
+      }
+      try {
+        child.stdin?.destroy();
+      } catch {
+        /* ignore */
+      }
+      try {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill('SIGTERM');
+        }
+      } catch {
+        /* ignore */
+      }
+      const timer = setTimeout(() => {
+        try {
+          if (child.exitCode === null && child.signalCode === null) {
+            child.kill('SIGKILL');
+          }
+        } catch {
+          /* ignore */
+        }
+      }, 300);
+      timer.unref?.();
+    };
 
     try {
       const stdin = child.stdin;
@@ -538,6 +716,9 @@ export function createFfmpegMedia(options: FfmpegMediaOptions = {}): AudioMedia 
           `Audio playback failed (code=${String(result.code)}): ${trimmedStderr || 'unknown ffplay error'}`,
         );
       }
+    } catch (err) {
+      terminateChild();
+      throw err;
     } finally {
       signal?.removeEventListener('abort', onAbort);
     }
@@ -624,6 +805,7 @@ export function createFfmpegMedia(options: FfmpegMediaOptions = {}): AudioMedia 
   }
 
   function killSync(): void {
+    captureStartCancelled = true;
     for (const child of activeChildren) {
       try {
         child.kill('SIGKILL');
@@ -632,7 +814,8 @@ export function createFfmpegMedia(options: FfmpegMediaOptions = {}): AudioMedia 
       }
     }
     activeChildren.clear();
-    captureChild = null;
+    activeCapture = null;
+    startingCapture = null;
     playbackChild = null;
   }
 

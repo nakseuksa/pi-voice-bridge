@@ -115,6 +115,7 @@ function buildDashScopeConfig(
     summarizerModel: settings.summarizer.model,
     summarizerTimeoutMs: settings.summarizer.timeoutMs,
     summarizerMaxTokens: settings.summarizer.maxTokens,
+    disableReasoning: settings.summarizer.disableReasoning,
     ttsModel: settings.tts.model,
     ttsStreaming: settings.tts.streaming,
     ttsTimeoutMs: settings.tts.timeoutMs,

@@ -1,5 +1,6 @@
 import { lookup } from 'node:dns/promises';
-import { isIP } from 'node:net';
+import https from 'node:https';
+import { BlockList, isIP } from 'node:net';
 import type { TtsAudioStream } from '../audio/media.ts';
 import type {
   AsrProviderId,
@@ -110,6 +111,49 @@ export function combineSignals(
   return userSignal ? AbortSignal.any([userSignal, timeoutSignal]) : timeoutSignal;
 }
 
+/**
+ * Performs a fetch whose `headerTimeoutMs` applies ONLY until HTTP response headers arrive
+ * (TTFB), while `userSignal` remains wired for the entire response body lifetime.
+ */
+export async function fetchWithHeaderTimeout(
+  fetchImpl: FetchLike,
+  input: string | URL | Request,
+  init: Omit<RequestInit, 'signal'>,
+  userSignal: AbortSignal | undefined,
+  headerTimeoutMs: number,
+): Promise<Response> {
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const onUserAbort = () => {
+    controller.abort(userSignal?.reason ?? new DOMException('Aborted', 'AbortError'));
+  };
+  if (userSignal?.aborted) {
+    onUserAbort();
+  } else {
+    userSignal?.addEventListener('abort', onUserAbort, { once: true });
+  }
+
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort(new DOMException('Request header timed out', 'TimeoutError'));
+  }, headerTimeoutMs);
+  timer.unref?.();
+
+  try {
+    const res = await fetchImpl(input, { ...init, signal: controller.signal });
+    clearTimeout(timer);
+    return res;
+  } catch (err) {
+    clearTimeout(timer);
+    userSignal?.removeEventListener('abort', onUserAbort);
+    if (timedOut && !userSignal?.aborted) {
+      throw new DOMException('Request header timed out', 'TimeoutError');
+    }
+    throw err;
+  }
+}
+
 export function parseRetryAfterMs(headerValue: string | null): number | undefined {
   if (!headerValue) return undefined;
   const trimmed = headerValue.trim();
@@ -184,40 +228,106 @@ export function wrapFetchError(
   });
 }
 
+const PRIVATE_IP_BLOCKLIST = (() => {
+  const bl = new BlockList();
+  // IPv4 non-public ranges (also automatically matched for IPv4-mapped IPv6 ::ffff:0:0/96)
+  bl.addSubnet('0.0.0.0', 8, 'ipv4');
+  bl.addSubnet('10.0.0.0', 8, 'ipv4');
+  bl.addSubnet('100.64.0.0', 10, 'ipv4');
+  bl.addSubnet('127.0.0.0', 8, 'ipv4');
+  bl.addSubnet('169.254.0.0', 16, 'ipv4');
+  bl.addSubnet('172.16.0.0', 12, 'ipv4');
+  bl.addSubnet('192.0.0.0', 24, 'ipv4');
+  bl.addSubnet('192.0.2.0', 24, 'ipv4');
+  bl.addSubnet('192.168.0.0', 16, 'ipv4');
+  bl.addSubnet('198.18.0.0', 15, 'ipv4');
+  bl.addSubnet('198.51.100.0', 24, 'ipv4');
+  bl.addSubnet('203.0.113.0', 24, 'ipv4');
+  bl.addSubnet('224.0.0.0', 4, 'ipv4');
+  bl.addSubnet('240.0.0.0', 4, 'ipv4');
+
+  // IPv6 non-public / transition / special-use ranges
+  bl.addSubnet('::', 96, 'ipv6'); // ::, ::1, and IPv4-compatible ::a.b.c.d
+  bl.addSubnet('::ffff:0:0:0', 96, 'ipv6'); // IPv4-translated (RFC 2765)
+  bl.addSubnet('64:ff9b::', 96, 'ipv6'); // NAT64 well-known prefix
+  bl.addSubnet('64:ff9b:1::', 48, 'ipv6'); // NAT64 local-use prefix
+  bl.addSubnet('100::', 64, 'ipv6'); // Discard-only
+  bl.addSubnet('2001::', 32, 'ipv6'); // Teredo
+  bl.addSubnet('2001:db8::', 32, 'ipv6'); // Documentation
+  bl.addSubnet('2002::', 16, 'ipv6'); // 6to4 (can embed private IPv4)
+  bl.addSubnet('fc00::', 7, 'ipv6'); // Unique Local Address
+  bl.addSubnet('fe80::', 10, 'ipv6'); // Link-local
+  bl.addSubnet('fec0::', 10, 'ipv6'); // Deprecated site-local
+  bl.addSubnet('ff00::', 8, 'ipv6'); // Multicast
+  return bl;
+})();
+
 export function isPrivateOrLoopbackIp(address: string): boolean {
-  const normalized = address.trim().toLowerCase();
+  const raw = address.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  // Strip IPv6 zone identifier (e.g. fe80::1%eth0) before checking
+  const normalized = raw.includes('%') ? raw.slice(0, raw.indexOf('%')) : raw;
   const ipVersion = isIP(normalized);
   if (ipVersion === 4) {
-    const parts = normalized.split('.').map(Number);
-    const a = parts[0] ?? -1;
-    const b = parts[1] ?? -1;
-    if (a === 0 || a === 10 || a === 127) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 100 && b >= 64 && b <= 127) return true;
-    if (a >= 224) return true;
-    return false;
+    return PRIVATE_IP_BLOCKLIST.check(normalized, 'ipv4');
   }
   if (ipVersion === 6) {
-    if (normalized === '::' || normalized === '::1') return true;
-    if (normalized.startsWith('fc') || normalized.startsWith('fd')) return true;
-    if (normalized.startsWith('fe8') || normalized.startsWith('fe9') || normalized.startsWith('fea') || normalized.startsWith('feb')) {
-      return true;
-    }
-    if (normalized.startsWith('::ffff:')) {
-      const mapped = normalized.slice('::ffff:'.length);
-      if (isIP(mapped) === 4) return isPrivateOrLoopbackIp(mapped);
-    }
-    return false;
+    return PRIVATE_IP_BLOCKLIST.check(normalized, 'ipv6');
   }
   return true;
 }
 
+export interface AsyncChunksOptions {
+  readonly maxBytes?: number;
+  readonly idleTimeoutMs?: number;
+  readonly provider?: AnyProviderId;
+  readonly signal?: AbortSignal;
+}
+
+export async function readWithIdleTimeout<T>(
+  readPromise: Promise<T>,
+  idleTimeoutMs: number | undefined,
+  onTimeout: () => void,
+  provider?: AnyProviderId,
+): Promise<T> {
+  if (idleTimeoutMs === undefined || idleTimeoutMs <= 0) {
+    return readPromise;
+  }
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      onTimeout();
+      if (provider) {
+        reject(
+          new ProviderError({
+            code: 'timeout',
+            provider,
+            message: `${provider} audio stream stalled (${String(idleTimeoutMs)}ms idle timeout)`,
+          }),
+        );
+      } else {
+        reject(new DOMException('Audio stream idle timeout', 'TimeoutError'));
+      }
+    }, idleTimeoutMs);
+    timer.unref?.();
+  });
+
+  try {
+    return await Promise.race([readPromise, timeoutPromise]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 export async function* responseToAsyncChunks(
   response: Response,
-  maxBytes?: number,
+  maxBytesOrOptions?: number | AsyncChunksOptions,
 ): AsyncIterable<Uint8Array> {
+  const opts: AsyncChunksOptions =
+    typeof maxBytesOrOptions === 'number'
+      ? { maxBytes: maxBytesOrOptions }
+      : (maxBytesOrOptions ?? {});
+  const { maxBytes, idleTimeoutMs, provider, signal } = opts;
+
   if (!response.body) {
     const buf = new Uint8Array(await response.arrayBuffer());
     if (maxBytes !== undefined && buf.byteLength > maxBytes) {
@@ -229,21 +339,261 @@ export async function* responseToAsyncChunks(
 
   const reader = response.body.getReader();
   let total = 0;
+  let finished = false;
+  const onAbort = () => {
+    void reader.cancel().catch(() => {});
+  };
+  signal?.addEventListener('abort', onAbort, { once: true });
+
   try {
     while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
+      if (signal?.aborted) break;
+      const { done, value } = await readWithIdleTimeout(
+        reader.read(),
+        idleTimeoutMs,
+        () => {
+          void reader.cancel().catch(() => {});
+        },
+        provider,
+      );
+      if (done) {
+        finished = true;
+        break;
+      }
       if (!value || value.byteLength === 0) continue;
       total += value.byteLength;
       if (maxBytes !== undefined && total > maxBytes) {
         await reader.cancel().catch(() => {});
+        finished = true;
         throw new Error(`Audio download exceeded ${String(maxBytes)} byte limit.`);
       }
       yield value;
     }
   } finally {
+    signal?.removeEventListener('abort', onAbort);
+    if (!finished) {
+      await reader.cancel().catch(() => {});
+    }
     reader.releaseLock();
   }
+}
+
+function hasHttpsProxyEnv(env: Readonly<Record<string, string | undefined>> = process.env): boolean {
+  return Boolean(
+    env.HTTPS_PROXY?.trim() ||
+      env.https_proxy?.trim() ||
+      env.ALL_PROXY?.trim() ||
+      env.all_proxy?.trim(),
+  );
+}
+
+/**
+ * Direct HTTPS download pinned to pre-validated IP record(s) to close DNS rebinding / TOCTOU.
+ * Preserves TLS SNI verification, refuses redirects, sends ZERO Authorization headers,
+ * and enforces header timeout, per-chunk idle timeout, and maxBytes ceiling.
+ */
+async function pinnedHttpsAudioDownload(
+  parsed: URL,
+  hostname: string,
+  pinnedRecords: readonly { readonly address: string; readonly family: number }[],
+  options: {
+    readonly provider: AudioProviderId;
+    readonly format: AudioFormat;
+    readonly sampleRate?: number;
+    readonly signal?: AbortSignal;
+    readonly maxBytes: number;
+    readonly timeoutMs: number;
+  },
+): Promise<TtsAudioStream> {
+  const first = pinnedRecords[0];
+  if (!first) {
+    throw new ProviderError({
+      code: 'ssrf_blocked',
+      provider: options.provider,
+      message: 'Refused TTS audio download host with no valid resolved IPs.',
+    });
+  }
+
+  return new Promise<TtsAudioStream>((resolve, reject) => {
+    let settled = false;
+    let timedOut = false;
+
+    const customLookup = (
+      _host: string,
+      lookupOpts: { readonly all?: boolean } | ((err: NodeJS.ErrnoException | null, addr: string, fam: number) => void),
+      cb?: (
+        err: NodeJS.ErrnoException | null,
+        addr: string | readonly { readonly address: string; readonly family: number }[],
+        fam?: number,
+      ) => void,
+    ) => {
+      if (typeof lookupOpts === 'function') {
+        lookupOpts(null, first.address, first.family);
+        return;
+      }
+      if (lookupOpts?.all) {
+        cb?.(
+          null,
+          pinnedRecords.map((r) => ({ address: r.address, family: r.family })),
+        );
+      } else {
+        cb?.(null, first.address, first.family);
+      }
+    };
+
+    const req = https.request(
+      {
+        protocol: 'https:',
+        hostname,
+        servername: isIP(hostname) === 0 ? hostname : undefined,
+        port: parsed.port ? Number(parsed.port) : 443,
+        path: `${parsed.pathname}${parsed.search}`,
+        method: 'GET',
+        lookup: customLookup as unknown as typeof import('node:dns').lookup,
+        ...(options.signal ? { signal: options.signal } : {}),
+      },
+      (res) => {
+        clearTimeout(headerTimer);
+        const status = res.statusCode ?? 0;
+
+        if (status >= 300 && status < 400) {
+          res.destroy();
+          if (!settled) {
+            settled = true;
+            reject(
+              new ProviderError({
+                code: 'ssrf_blocked',
+                provider: options.provider,
+                message: `Refused redirect (${String(status)}) during TTS audio download.`,
+              }),
+            );
+          }
+          return;
+        }
+
+        if (status < 200 || status >= 300) {
+          const errChunks: Buffer[] = [];
+          let errLen = 0;
+          res.on('data', (chunk: Buffer) => {
+            if (errLen < 1024) {
+              errChunks.push(chunk);
+              errLen += chunk.byteLength;
+            }
+          });
+          res.on('end', () => {
+            if (!settled) {
+              settled = true;
+              const retryAfter = res.headers['retry-after'];
+              const retryStr = Array.isArray(retryAfter) ? (retryAfter[0] ?? null) : (retryAfter ?? null);
+              reject(
+                classifyHttpError(
+                  options.provider,
+                  status,
+                  Buffer.concat(errChunks).toString('utf8'),
+                  retryStr,
+                ),
+              );
+            }
+          });
+          res.on('error', (err) => {
+            if (!settled) {
+              settled = true;
+              reject(wrapFetchError(options.provider, err, options.signal));
+            }
+          });
+          return;
+        }
+
+        const contentLengthHeader = res.headers['content-length'];
+        const contentLength = Array.isArray(contentLengthHeader)
+          ? contentLengthHeader[0]
+          : contentLengthHeader;
+        if (contentLength && Number(contentLength) > options.maxBytes) {
+          res.destroy();
+          if (!settled) {
+            settled = true;
+            reject(
+              new ProviderError({
+                code: 'payload_too_large',
+                provider: options.provider,
+                message: `TTS audio download size (${contentLength} bytes) exceeds 10 MB limit.`,
+              }),
+            );
+          }
+          return;
+        }
+
+        settled = true;
+        const chunks = (async function* (): AsyncIterable<Uint8Array> {
+          let total = 0;
+          let idleTimer: ReturnType<typeof setTimeout> | null = null;
+          const resetIdle = () => {
+            if (idleTimer) clearTimeout(idleTimer);
+            idleTimer = setTimeout(() => {
+              res.destroy(
+                new ProviderError({
+                  code: 'timeout',
+                  provider: options.provider,
+                  message: `${options.provider} audio download stalled (${String(options.timeoutMs)}ms idle timeout)`,
+                }),
+              );
+            }, options.timeoutMs);
+            idleTimer.unref?.();
+          };
+          resetIdle();
+
+          try {
+            for await (const raw of res) {
+              resetIdle();
+              const buf = raw instanceof Uint8Array ? raw : Buffer.from(raw as string);
+              if (buf.byteLength === 0) continue;
+              total += buf.byteLength;
+              if (total > options.maxBytes) {
+                res.destroy();
+                throw new Error(`Audio download exceeded ${String(options.maxBytes)} byte limit.`);
+              }
+              yield buf;
+            }
+          } finally {
+            if (idleTimer) clearTimeout(idleTimer);
+            if (!res.destroyed) res.destroy();
+          }
+        })();
+
+        resolve({
+          format: options.format,
+          ...(options.sampleRate !== undefined ? { sampleRate: options.sampleRate } : {}),
+          chunks,
+        });
+      },
+    );
+
+    const headerTimer = setTimeout(() => {
+      timedOut = true;
+      req.destroy(new DOMException('Audio download header timed out', 'TimeoutError'));
+    }, options.timeoutMs);
+    headerTimer.unref?.();
+
+    req.on('error', (err) => {
+      clearTimeout(headerTimer);
+      if (!settled) {
+        settled = true;
+        if (timedOut && !options.signal?.aborted) {
+          reject(
+            new ProviderError({
+              code: 'timeout',
+              provider: options.provider,
+              message: `${options.provider} request timed out`,
+            }),
+          );
+          return;
+        }
+        reject(wrapFetchError(options.provider, err, options.signal));
+      }
+    });
+
+    req.end();
+  });
 }
 
 export const MAX_SECONDARY_AUDIO_BYTES = 10 * 1024 * 1024; // 10 MB
@@ -297,7 +647,9 @@ export async function secureDownloadAudioStream(
     });
   }
 
-  if (isIP(hostname) !== 0) {
+  let pinnedRecords: readonly { readonly address: string; readonly family: number }[];
+  const literalFamily = isIP(hostname);
+  if (literalFamily !== 0) {
     if (isPrivateOrLoopbackIp(hostname)) {
       throw new ProviderError({
         code: 'ssrf_blocked',
@@ -305,6 +657,7 @@ export async function secureDownloadAudioStream(
         message: 'Refused private or loopback IP for TTS audio download.',
       });
     }
+    pinnedRecords = [{ address: hostname, family: literalFamily }];
   } else {
     const dnsLookup = options.lookupImpl ?? (async (host: string) => lookup(host, { all: true }));
     let records: readonly { readonly address: string; readonly family: number }[];
@@ -324,21 +677,39 @@ export async function secureDownloadAudioStream(
         message: 'Refused TTS audio download host resolving to private/loopback IP.',
       });
     }
+    pinnedRecords = records;
+  }
+
+  const maxBytes = options.maxBytes ?? MAX_SECONDARY_AUDIO_BYTES;
+  const timeoutMs = options.timeoutMs ?? SECONDARY_DOWNLOAD_TIMEOUT_MS;
+
+  // Use IP-pinned HTTPS transport in production when no custom fetchImpl or HTTPS proxy is active
+  if (!options.fetchImpl && !hasHttpsProxyEnv()) {
+    return pinnedHttpsAudioDownload(parsed, hostname, pinnedRecords, {
+      provider: options.provider,
+      format: options.format,
+      ...(options.sampleRate !== undefined ? { sampleRate: options.sampleRate } : {}),
+      ...(options.signal ? { signal: options.signal } : {}),
+      maxBytes,
+      timeoutMs,
+    });
   }
 
   const fetchImpl = options.fetchImpl ?? fetch;
-  const maxBytes = options.maxBytes ?? MAX_SECONDARY_AUDIO_BYTES;
-  const timeoutMs = options.timeoutMs ?? SECONDARY_DOWNLOAD_TIMEOUT_MS;
-  const signal = combineSignals(options.signal, timeoutMs);
 
   let response: Response;
   try {
-    // Explicitly send NO Authorization header and refuse unexpected cross-scheme redirects via manual check
-    response = await fetchImpl(parsed.toString(), {
-      method: 'GET',
-      redirect: 'error',
-      signal,
-    });
+    // Explicitly send NO Authorization header and refuse redirects
+    response = await fetchWithHeaderTimeout(
+      fetchImpl,
+      parsed.toString(),
+      {
+        method: 'GET',
+        redirect: 'error',
+      },
+      options.signal,
+      timeoutMs,
+    );
   } catch (err) {
     throw wrapFetchError(options.provider, err, options.signal);
   }
@@ -350,6 +721,7 @@ export async function secureDownloadAudioStream(
 
   const contentLength = response.headers.get('content-length');
   if (contentLength && Number(contentLength) > maxBytes) {
+    void response.body?.cancel().catch(() => {});
     throw new ProviderError({
       code: 'payload_too_large',
       provider: options.provider,
@@ -360,6 +732,11 @@ export async function secureDownloadAudioStream(
   return {
     format: options.format,
     ...(options.sampleRate !== undefined ? { sampleRate: options.sampleRate } : {}),
-    chunks: responseToAsyncChunks(response, maxBytes),
+    chunks: responseToAsyncChunks(response, {
+      maxBytes,
+      idleTimeoutMs: timeoutMs,
+      provider: options.provider,
+      ...(options.signal ? { signal: options.signal } : {}),
+    }),
   };
 }

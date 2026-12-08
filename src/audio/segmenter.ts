@@ -103,7 +103,7 @@ export class UtteranceSegmenter {
     this.halfDuplexSuppressed = false;
 
     // Full-duplex during active playback: require sustained speech >= bargeInMinSpeechMs + RMS gate
-    // before confirming barge-in, while preserving prefix + candidate frames so leading syllables survive.
+    // before confirming barge-in, while preserving any pre-playback speechFrames + prefix + candidate frames.
     if (this.config.duplex === 'full' && ctx.isPlaying && !this.confirmedBargeIn) {
       const frameRms = computePcm16Rms(frame);
       const isStrongVoice =
@@ -114,16 +114,44 @@ export class UtteranceSegmenter {
         this.bargeInCandidateMs += FRAME_DURATION_MS;
 
         if (this.bargeInCandidateMs >= this.config.bargeInMinSpeechMs) {
+          const alreadyInSpeech = this.inSpeech;
           this.confirmedBargeIn = true;
           this.inSpeech = true;
-          this.speechFrames = [...this.prefixRing, ...this.bargeInCandidateFrames];
-          this.prefixRing.length = 0;
-          this.speechMs = this.bargeInCandidateMs;
+          if (alreadyInSpeech) {
+            this.speechFrames = [...this.speechFrames, ...this.bargeInCandidateFrames];
+            this.speechMs += this.bargeInCandidateMs;
+          } else {
+            this.speechFrames = [...this.prefixRing, ...this.bargeInCandidateFrames];
+            this.prefixRing.length = 0;
+            this.speechMs = this.bargeInCandidateMs;
+          }
           this.totalUtteranceMs = this.speechFrames.length * FRAME_DURATION_MS;
           this.silenceMs = 0;
           this.bargeInCandidateFrames = [];
           this.bargeInCandidateMs = 0;
-          events.push({ type: 'barge_in_confirmed' }, { type: 'speech_started' });
+          events.push({ type: 'barge_in_confirmed' });
+          if (!alreadyInSpeech) {
+            events.push({ type: 'speech_started' });
+          }
+        }
+      } else if (this.inSpeech) {
+        // User was already speaking before playback began; preserve existing speech frames instead of discarding them.
+        if (this.bargeInCandidateFrames.length > 0) {
+          this.speechFrames.push(...this.bargeInCandidateFrames);
+          this.speechMs += this.bargeInCandidateMs;
+          this.totalUtteranceMs += this.bargeInCandidateFrames.length * FRAME_DURATION_MS;
+          this.bargeInCandidateFrames = [];
+          this.bargeInCandidateMs = 0;
+        }
+        this.speechFrames.push(Buffer.from(frame));
+        this.totalUtteranceMs += FRAME_DURATION_MS;
+        this.silenceMs += FRAME_DURATION_MS;
+        if (this.totalUtteranceMs >= this.config.maxUtteranceMs) {
+          const emitted = this.finishUtterance(true);
+          if (emitted) events.push(emitted);
+        } else if (this.silenceMs >= this.config.silenceDurationMs) {
+          const emitted = this.finishUtterance(false);
+          if (emitted) events.push(emitted);
         }
       } else {
         // Not sustained speech: roll candidate frames back into prefix ring and reset candidate counter

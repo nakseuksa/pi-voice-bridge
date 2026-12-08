@@ -256,6 +256,69 @@ export function resolveSettingsPath(
   return join(base, 'pi-voice-bridge', 'settings.json');
 }
 
+const VALID_SHORTCUT_MODIFIERS = new Set(['ctrl', 'alt', 'shift', 'super']);
+const VALID_FUNCTION_KEYS = new Set([
+  'f1', 'f2', 'f3', 'f4', 'f5', 'f6', 'f7', 'f8', 'f9', 'f10', 'f11', 'f12',
+]);
+const VALID_NAMED_KEYS = new Set([
+  ...VALID_FUNCTION_KEYS,
+  'space', 'tab', 'enter', 'return', 'backspace', 'delete', 'insert',
+  'home', 'end', 'pageup', 'pagedown', 'up', 'down', 'left', 'right',
+]);
+const VALID_SYMBOL_KEYS = new Set([
+  '`', '-', '=', '[', ']', '\\', ';', "'", ',', '.', '/',
+]);
+const RESERVED_HOST_SHORTCUTS = new Set(['ctrl+c', 'ctrl+d', 'ctrl+z', 'escape', 'esc', 'enter', 'return']);
+
+/**
+ * Validates and normalizes a Pi shortcut key identifier (e.g. "alt+m", "ctrl+alt+v", "f2").
+ * Rejects bare printable characters (which would hijack typing), unknown tokens, and reserved host keys.
+ */
+export function validateShortcut(
+  raw: string,
+): { readonly ok: true; readonly shortcut: string } | { readonly ok: false; readonly reason: string } {
+  const normalized = raw.trim().toLowerCase();
+  if (!normalized) return { ok: false, reason: 'shortcut is empty' };
+  if (/\s/.test(normalized)) return { ok: false, reason: 'shortcut cannot contain whitespace' };
+
+  const parts = normalized.split('+');
+  if (parts.some((p) => p.length === 0)) {
+    return { ok: false, reason: 'shortcut has empty key segment' };
+  }
+
+  const baseKey = parts[parts.length - 1]!;
+  const modifiers = parts.slice(0, -1);
+  const seenMods = new Set<string>();
+  for (const mod of modifiers) {
+    if (!VALID_SHORTCUT_MODIFIERS.has(mod)) {
+      return { ok: false, reason: `unknown modifier "${mod}" (use ctrl, alt, shift, super)` };
+    }
+    if (seenMods.has(mod)) {
+      return { ok: false, reason: `duplicate modifier "${mod}"` };
+    }
+    seenMods.add(mod);
+  }
+
+  const isSingleAlnum = baseKey.length === 1 && /^[a-z0-9]$/.test(baseKey);
+  const isSingleSymbol = baseKey.length === 1 && VALID_SYMBOL_KEYS.has(baseKey);
+  const isNamed = VALID_NAMED_KEYS.has(baseKey);
+  if (!isSingleAlnum && !isSingleSymbol && !isNamed) {
+    return { ok: false, reason: `unsupported key "${baseKey}"` };
+  }
+
+  // Require at least one modifier unless binding a function key (f1..f12) so bare letters/keys don't hijack typing
+  if (modifiers.length === 0 && !VALID_FUNCTION_KEYS.has(baseKey)) {
+    return { ok: false, reason: `key "${baseKey}" requires a modifier (e.g. alt+${baseKey}) or use f1..f12` };
+  }
+
+  const canonical = [...modifiers, baseKey].join('+');
+  if (RESERVED_HOST_SHORTCUTS.has(canonical)) {
+    return { ok: false, reason: `"${canonical}" conflicts with a reserved Pi shortcut` };
+  }
+
+  return { ok: true, shortcut: canonical };
+}
+
 /**
  * Lightweight synchronous shortcut reader for extension factory load time so
  * `pi.registerShortcut(...)` honors user-configured shortcuts after `/reload`.
@@ -264,7 +327,8 @@ export function readShortcutSync(path = resolveSettingsPath()): string {
   try {
     const parsed: unknown = JSON.parse(readFileSync(path, 'utf8'));
     if (isRecord(parsed) && typeof parsed.shortcut === 'string' && parsed.shortcut.trim().length > 0) {
-      return parsed.shortcut.trim().toLowerCase();
+      const checked = validateShortcut(parsed.shortcut);
+      if (checked.ok) return checked.shortcut;
     }
   } catch {
     // Missing or malformed settings fall back safely to default shortcut
@@ -610,9 +674,23 @@ export function normalizeSettings(raw: unknown): {
     diagnostics,
   );
 
+  let shortcut = DEFAULT_SETTINGS.shortcut;
+  if (obj.shortcut !== undefined) {
+    if (typeof obj.shortcut === 'string') {
+      const checked = validateShortcut(obj.shortcut);
+      if (checked.ok) {
+        shortcut = checked.shortcut;
+      } else {
+        diagnostics.push(`Invalid shortcut "${obj.shortcut}" (${checked.reason}); using "${DEFAULT_SETTINGS.shortcut}".`);
+      }
+    } else {
+      diagnostics.push(`Invalid shortcut; using "${DEFAULT_SETTINGS.shortcut}".`);
+    }
+  }
+
   const settings: VoiceSettings = {
     inputMode: readEnum(obj.inputMode, new Set(['manual', 'vad']), DEFAULT_SETTINGS.inputMode, 'inputMode', diagnostics),
-    shortcut: readNonEmptyString(obj.shortcut, DEFAULT_SETTINGS.shortcut, 'shortcut', diagnostics),
+    shortcut,
     dispatchMode: {
       manual: readEnum(
         dispatch.manual,
@@ -955,7 +1033,7 @@ export async function saveSettings(
   next: VoiceSettings,
   path = resolveSettingsPath(),
   options: SaveSettingsOptions = {},
-): Promise<void> {
+): Promise<VoiceSettings> {
   const nextSecrets = scanSecrets(next);
   if (nextSecrets.length > 0 && !options.stripSecrets) {
     throw new SettingsSecurityError(
@@ -1006,4 +1084,6 @@ export async function saveSettings(
   } finally {
     await rm(tmpPath, { force: true });
   }
+
+  return normalized.settings;
 }

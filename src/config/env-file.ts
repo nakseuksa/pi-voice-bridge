@@ -163,3 +163,24 @@ export async function loadMergedEnv(
     warnings,
   };
 }
+
+const SUBPROCESS_SECRET_KEY_RE =
+  /(?:^|_)(?:API_KEY|SECRET_KEY|ACCESS_TOKEN|AUTH_TOKEN|PRIVATE_KEY|CLIENT_SECRET|PASSWORD)$/i;
+
+/**
+ * Strips API keys / secrets (and any keys loaded from `.env`) before passing `env`
+ * to audio capture/playback subprocesses (ffmpeg, ffplay, or custom commands),
+ * while preserving audio & desktop runtime variables (PATH, PULSE_*, PIPEWIRE_*, XDG_RUNTIME_DIR, etc.).
+ */
+export function sanitizeEnvForSubprocess(
+  env: Readonly<Record<string, string | undefined>>,
+  extraRedactedKeys: readonly string[] = [],
+): Record<string, string | undefined> {
+  const blocked = new Set(extraRedactedKeys);
+  const out: Record<string, string | undefined> = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (blocked.has(key) || SUBPROCESS_SECRET_KEY_RE.test(key)) continue;
+    out[key] = value;
+  }
+  return out;
+}

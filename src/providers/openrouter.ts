@@ -1,9 +1,11 @@
+import { createHash } from 'node:crypto';
 import { buildSummarySystemPrompt } from '../config/prompts.ts';
 import type { OpenRouterDataCollection } from '../config/settings.ts';
 import {
   ProviderError,
   classifyHttpError,
   combineSignals,
+  fetchWithHeaderTimeout,
   responseToAsyncChunks,
   wrapFetchError,
   type AsrProvider,
@@ -110,6 +112,7 @@ export function createOpenRouterAsrProvider(config: OpenRouterClientConfig): Asr
   async function sendMultipart(
     request: AsrRequest,
     responseFormat: 'verbose_json' | 'json',
+    signal: AbortSignal,
   ): Promise<{ readonly res: Response; readonly bodyText: string }> {
     const form = new FormData();
     form.append('model', config.asrModel);
@@ -121,7 +124,6 @@ export function createOpenRouterAsrProvider(config: OpenRouterClientConfig): Asr
     wavBytes.set(request.wav);
     form.append('file', new Blob([wavBytes], { type: 'audio/wav' }), 'utterance.wav');
 
-    const signal = combineSignals(request.signal, config.asrTimeoutMs);
     let res: Response;
     try {
       res = await fetchImpl(`${baseUrl}/audio/transcriptions`, {
@@ -143,8 +145,10 @@ export function createOpenRouterAsrProvider(config: OpenRouterClientConfig): Asr
   return {
     id: 'openrouter',
     async transcribe(request: AsrRequest): Promise<AsrResult> {
+      // Share a single timeout budget across the initial attempt and any 400 fallback retry
+      const signal = combineSignals(request.signal, config.asrTimeoutMs);
       const initialFormat = modelLikelySupportsVerboseJson(config.asrModel) ? 'verbose_json' : 'json';
-      let attempt = await sendMultipart(request, initialFormat);
+      let attempt = await sendMultipart(request, initialFormat, signal);
 
       // EXP-1 finding: non-Whisper models reject verbose_json with HTTP 400 -> retry with json
       if (
@@ -153,7 +157,7 @@ export function createOpenRouterAsrProvider(config: OpenRouterClientConfig): Asr
         initialFormat === 'verbose_json' &&
         /verbose_json/i.test(attempt.bodyText)
       ) {
-        attempt = await sendMultipart(request, 'json');
+        attempt = await sendMultipart(request, 'json', signal);
       }
 
       if (!attempt.res.ok) {
@@ -194,6 +198,7 @@ export function createOpenRouterSummarizerProvider(
   async function callChat(
     request: SummarizeRequest,
     includeReasoningField: boolean,
+    signal: AbortSignal,
   ): Promise<{ readonly res: Response; readonly bodyText: string }> {
     const systemPrompt = buildSummarySystemPrompt({
       ...(request.styleInstructions !== undefined ? { styleInstructions: request.styleInstructions } : {}),
@@ -201,6 +206,7 @@ export function createOpenRouterSummarizerProvider(
       ...(request.truncatedNotice !== undefined ? { truncatedNotice: request.truncatedNotice } : {}),
     });
 
+    // Note: OpenRouter provider.data_collection / zdr routing is applied on /chat/completions (summarizer only).
     const providerRouting: Record<string, unknown> = {
       data_collection: config.dataCollection,
     };
@@ -219,7 +225,6 @@ export function createOpenRouterSummarizerProvider(
       payload.reasoning = { effort: 'none' };
     }
 
-    const signal = combineSignals(request.signal, config.summarizerTimeoutMs);
     let res: Response;
     try {
       res = await fetchImpl(`${baseUrl}/chat/completions`, {
@@ -242,7 +247,9 @@ export function createOpenRouterSummarizerProvider(
   return {
     id: 'openrouter',
     async summarize(request: SummarizeRequest): Promise<string> {
-      let attempt = await callChat(request, config.disableReasoning);
+      // Share a single timeout budget across the initial attempt and any 400 fallback retry
+      const signal = combineSignals(request.signal, config.summarizerTimeoutMs);
+      let attempt = await callChat(request, config.disableReasoning, signal);
 
       // Retry once without reasoning parameter if upstream rejects it with 400
       if (
@@ -251,7 +258,7 @@ export function createOpenRouterSummarizerProvider(
         config.disableReasoning &&
         /reasoning/i.test(attempt.bodyText)
       ) {
-        attempt = await callChat(request, false);
+        attempt = await callChat(request, false, signal);
       }
 
       if (!attempt.res.ok) {
@@ -301,18 +308,22 @@ export function createOpenRouterTtsProvider(config: OpenRouterClientConfig): Tts
         payload.speed = request.speed;
       }
 
-      const signal = combineSignals(request.signal, config.ttsTimeoutMs);
       let res: Response;
       try {
-        res = await fetchImpl(`${baseUrl}/audio/speech`, {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${config.apiKey}`,
-            'Content-Type': 'application/json',
+        res = await fetchWithHeaderTimeout(
+          fetchImpl,
+          `${baseUrl}/audio/speech`,
+          {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${config.apiKey}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify(payload),
           },
-          body: JSON.stringify(payload),
-          signal,
-        });
+          request.signal,
+          config.ttsTimeoutMs,
+        );
       } catch (err) {
         throw wrapFetchError('openrouter', err, request.signal);
       }
@@ -321,6 +332,12 @@ export function createOpenRouterTtsProvider(config: OpenRouterClientConfig): Tts
         const bodyText = await res.text().catch(() => '');
         throw classifyHttpError('openrouter', res.status, bodyText, res.headers.get('retry-after'));
       }
+
+      const chunkOpts = {
+        idleTimeoutMs: config.ttsTimeoutMs,
+        provider: 'openrouter' as const,
+        ...(request.signal ? { signal: request.signal } : {}),
+      };
 
       if (request.format === 'pcm') {
         const { sampleRate, channels } = parsePcmHeaderParams(
@@ -331,13 +348,13 @@ export function createOpenRouterTtsProvider(config: OpenRouterClientConfig): Tts
           format: 'pcm' as const,
           sampleRate,
           channels,
-          chunks: responseToAsyncChunks(res),
+          chunks: responseToAsyncChunks(res, chunkOpts),
         };
       }
 
       return {
         format: request.format,
-        chunks: responseToAsyncChunks(res),
+        chunks: responseToAsyncChunks(res, chunkOpts),
       };
     },
   };
@@ -357,8 +374,10 @@ export async function fetchOpenRouterAudioCatalog(options: {
   readonly signal?: AbortSignal;
 }): Promise<OpenRouterAudioCatalog> {
   const baseUrl = options.baseUrl.replace(/\/+$/, '');
+  const keyFingerprint = createHash('sha256').update(options.apiKey).digest('hex').slice(0, 16);
+  const cacheKey = `${baseUrl}::${keyFingerprint}`;
   const now = Date.now();
-  const cached = catalogCache.get(baseUrl);
+  const cached = catalogCache.get(cacheKey);
   if (!options.forceRefresh && cached && cached.expiresAt > now) {
     return cached.catalog;
   }
@@ -367,13 +386,42 @@ export async function fetchOpenRouterAudioCatalog(options: {
   const signal = combineSignals(options.signal, 15_000);
   const headers = { Authorization: `Bearer ${options.apiKey}` };
 
-  const [asrRes, ttsRes] = await Promise.all([
-    fetchImpl(`${baseUrl}/audio/transcriptions/models`, { headers, signal }),
-    fetchImpl(`${baseUrl}/audio/speech/models`, { headers, signal }),
-  ]);
+  let asrRes: Response;
+  let ttsRes: Response;
+  try {
+    [asrRes, ttsRes] = await Promise.all([
+      fetchImpl(`${baseUrl}/audio/transcriptions/models`, { headers, signal }),
+      fetchImpl(`${baseUrl}/audio/speech/models`, { headers, signal }),
+    ]);
+  } catch (err) {
+    throw wrapFetchError('openrouter', err, options.signal);
+  }
 
-  const asrJson = asrRes.ok ? ((await asrRes.json()) as { data?: { id?: string }[] }) : { data: [] };
-  const ttsJson = ttsRes.ok ? ((await ttsRes.json()) as { data?: Record<string, unknown>[] }) : { data: [] };
+  if (!asrRes.ok) {
+    const body = await asrRes.text().catch(() => '');
+    void ttsRes.body?.cancel().catch(() => {});
+    throw classifyHttpError('openrouter', asrRes.status, body, asrRes.headers.get('retry-after'));
+  }
+  if (!ttsRes.ok) {
+    const body = await ttsRes.text().catch(() => '');
+    void asrRes.body?.cancel().catch(() => {});
+    throw classifyHttpError('openrouter', ttsRes.status, body, ttsRes.headers.get('retry-after'));
+  }
+
+  let asrJson: { data?: { id?: string }[] };
+  let ttsJson: { data?: Record<string, unknown>[] };
+  try {
+    [asrJson, ttsJson] = (await Promise.all([asrRes.json(), ttsRes.json()])) as [
+      { data?: { id?: string }[] },
+      { data?: Record<string, unknown>[] },
+    ];
+  } catch {
+    throw new ProviderError({
+      code: 'invalid_response',
+      provider: 'openrouter',
+      message: 'OpenRouter model catalog returned invalid JSON.',
+    });
+  }
 
   const transcriptionModels = (asrJson.data ?? [])
     .map((m) => m.id)
@@ -404,6 +452,6 @@ export async function fetchOpenRouterAudioCatalog(options: {
     });
 
   const catalog: OpenRouterAudioCatalog = { transcriptionModels, speechModels };
-  catalogCache.set(baseUrl, { expiresAt: now + 5 * 60_000, catalog });
+  catalogCache.set(cacheKey, { expiresAt: now + 5 * 60_000, catalog });
   return catalog;
 }

@@ -164,7 +164,11 @@ export class SerialVadQueue {
     this.queue.length = 0;
   }
 
-  async flushAndClose(): Promise<void> {
+  /**
+   * Stops accepting frames, discards any queued unprocessed frames (intentional on mute/stop/mode-switch
+   * so partial audio is never sent unexpectedly), and waits for the currently executing frame to settle.
+   */
+  async discardAndClose(): Promise<void> {
     this.closed = true;
     this.queue.length = 0;
     while (this.processing) {
