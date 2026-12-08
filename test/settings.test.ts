@@ -9,6 +9,7 @@ import {
   loadSettings,
   normalizeSettings,
   resolveEndpointUrl,
+  resolveLocalEndpointUrl,
   resolveSettingsPath,
   saveSettings,
   scanSecrets,
@@ -38,6 +39,25 @@ describe('Settings schema, security boundary, and atomic symlink write', () => {
     );
     assert.equal(httpRejected.url, 'https://builtin.example.com');
     assert.ok(httpRejected.diagnostic?.includes('https://'));
+
+    // Local ASR allows loopback http:// only and rejects non-loopback http://
+    const loopbackOk = resolveLocalEndpointUrl(
+      'http://127.0.0.1:8787/v1/',
+      undefined,
+      'http://127.0.0.1:8787/v1',
+      'local ASR',
+    );
+    assert.equal(loopbackOk.url, 'http://127.0.0.1:8787/v1');
+    assert.equal(loopbackOk.diagnostic, undefined);
+
+    const remoteHttpRejected = resolveLocalEndpointUrl(
+      'http://192.168.1.50:8787/v1',
+      undefined,
+      'http://127.0.0.1:8787/v1',
+      'local ASR',
+    );
+    assert.equal(remoteHttpRejected.url, 'http://127.0.0.1:8787/v1');
+    assert.ok(remoteHttpRejected.diagnostic?.includes('loopback'));
   });
 
   it('detects forbidden secret keys & secret values without false positive on qwenTokenPlanBaseUrl', () => {

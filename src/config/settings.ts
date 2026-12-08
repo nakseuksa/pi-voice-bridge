@@ -9,6 +9,7 @@ export type DuplexMode = 'half' | 'full';
 export type DispatchMode = 'direct' | 'confirm';
 export type BusyDeliveryMode = 'followUp' | 'steer' | 'editor';
 export type AudioProviderId = 'dashscope' | 'qwen-token-plan' | 'openrouter';
+export type AsrProviderId = AudioProviderId | 'local-http';
 export type SummarizerProviderId = AudioProviderId | 'pi' | 'none';
 export type AudioFormat = 'mp3' | 'wav' | 'pcm' | 'ogg' | 'aac';
 export type OpenRouterDataCollection = 'deny' | 'allow';
@@ -26,7 +27,7 @@ export interface VoiceSettings {
     readonly maxRecordingMs: number;
   };
   readonly asr: {
-    readonly provider: AudioProviderId;
+    readonly provider: AsrProviderId;
     readonly model: string;
     readonly language: string;
     readonly minRmsThreshold: number;
@@ -79,6 +80,7 @@ export interface VoiceSettings {
     readonly qwenTokenPlanBaseUrl: string;
     readonly qwenChatBaseUrl: string | null;
     readonly openrouterBaseUrl: string;
+    readonly localAsrBaseUrl: string;
   };
 }
 
@@ -114,6 +116,7 @@ export const BUILTIN_ENDPOINTS = {
   dashscopeBaseUrl: 'https://dashscope.aliyuncs.com',
   qwenTokenPlanBaseUrl: 'https://token-plan.maas.qianwenaiapi.com',
   openrouterBaseUrl: 'https://openrouter.ai/api/v1',
+  localAsrBaseUrl: 'http://127.0.0.1:8787/v1',
 } as const;
 
 export const PROVIDER_PRESETS: Readonly<
@@ -213,6 +216,7 @@ export const DEFAULT_SETTINGS: VoiceSettings = {
     qwenTokenPlanBaseUrl: BUILTIN_ENDPOINTS.qwenTokenPlanBaseUrl,
     qwenChatBaseUrl: null,
     openrouterBaseUrl: BUILTIN_ENDPOINTS.openrouterBaseUrl,
+    localAsrBaseUrl: BUILTIN_ENDPOINTS.localAsrBaseUrl,
   },
 };
 
@@ -240,6 +244,7 @@ const SECRET_VALUE_PATTERNS: readonly RegExp[] = [
 ];
 
 const AUDIO_PROVIDERS = new Set<string>(['dashscope', 'qwen-token-plan', 'openrouter']);
+const ASR_PROVIDERS = new Set<string>(['dashscope', 'qwen-token-plan', 'openrouter', 'local-http']);
 const SUMMARIZER_PROVIDERS = new Set<string>(['dashscope', 'qwen-token-plan', 'openrouter', 'pi', 'none']);
 const AUDIO_FORMATS = new Set<string>(['mp3', 'wav', 'pcm', 'ogg', 'aac']);
 
@@ -349,6 +354,62 @@ export function validateHttpsUrl(raw: string): { ok: true; url: string } | { ok:
     return { ok: false, reason: 'URL must not contain embedded credentials' };
   }
   return { ok: true, url: parsed.toString().replace(/\/+$/, '') };
+}
+
+function isLoopbackHost(hostname: string): boolean {
+  const bare = hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  return bare === '127.0.0.1' || bare === 'localhost' || bare === '::1';
+}
+
+export function validateLocalOrHttpsUrl(
+  raw: string,
+): { ok: true; url: string } | { ok: false; reason: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: false, reason: 'URL is empty' };
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, reason: 'URL is malformed' };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, reason: 'URL must not contain embedded credentials' };
+  }
+  if (parsed.protocol === 'https:') {
+    return { ok: true, url: parsed.toString().replace(/\/+$/, '') };
+  }
+  if (parsed.protocol === 'http:' && isLoopbackHost(parsed.hostname)) {
+    return { ok: true, url: parsed.toString().replace(/\/+$/, '') };
+  }
+  return {
+    ok: false,
+    reason: 'Local ASR URL must use http:// on loopback (127.0.0.1 / localhost / ::1) or https://',
+  };
+}
+
+export function resolveLocalEndpointUrl(
+  envValue: string | undefined,
+  settingValue: string | null | undefined,
+  fallback: string,
+  label: string,
+): { readonly url: string; readonly diagnostic?: string } {
+  if (envValue !== undefined && envValue.trim().length > 0) {
+    const checked = validateLocalOrHttpsUrl(envValue);
+    if (checked.ok) return { url: checked.url };
+    return {
+      url: fallback,
+      diagnostic: `Invalid ${label} environment URL (${checked.reason}); falling back to ${fallback}.`,
+    };
+  }
+  if (settingValue !== undefined && settingValue !== null && settingValue.trim().length > 0) {
+    const checked = validateLocalOrHttpsUrl(settingValue);
+    if (checked.ok) return { url: checked.url };
+    return {
+      url: fallback,
+      diagnostic: `Invalid ${label} setting URL (${checked.reason}); falling back to ${fallback}.`,
+    };
+  }
+  return { url: fallback };
 }
 
 export function resolveEndpointUrl(
@@ -508,6 +569,14 @@ export function normalizeSettings(raw: unknown): {
   );
   if (openrouterUrl.diagnostic) diagnostics.push(openrouterUrl.diagnostic);
 
+  const localAsrUrl = resolveLocalEndpointUrl(
+    undefined,
+    typeof endpoints.localAsrBaseUrl === 'string' ? endpoints.localAsrBaseUrl : undefined,
+    DEFAULT_SETTINGS.endpoints.localAsrBaseUrl,
+    'endpoints.localAsrBaseUrl',
+  );
+  if (localAsrUrl.diagnostic) diagnostics.push(localAsrUrl.diagnostic);
+
   let qwenChatBaseUrl: string | null = null;
   if (endpoints.qwenChatBaseUrl !== undefined && endpoints.qwenChatBaseUrl !== null) {
     if (typeof endpoints.qwenChatBaseUrl === 'string' && endpoints.qwenChatBaseUrl.trim().length > 0) {
@@ -572,7 +641,7 @@ export function normalizeSettings(raw: unknown): {
       maxRecordingMs,
     },
     asr: {
-      provider: readEnum(asr.provider, AUDIO_PROVIDERS, DEFAULT_SETTINGS.asr.provider, 'asr.provider', diagnostics),
+      provider: readEnum(asr.provider, ASR_PROVIDERS, DEFAULT_SETTINGS.asr.provider, 'asr.provider', diagnostics),
       model: readNonEmptyString(asr.model, DEFAULT_SETTINGS.asr.model, 'asr.model', diagnostics),
       language: readNonEmptyString(asr.language, DEFAULT_SETTINGS.asr.language, 'asr.language', diagnostics),
       minRmsThreshold: readBoundedNumber(
@@ -790,6 +859,7 @@ export function normalizeSettings(raw: unknown): {
       qwenTokenPlanBaseUrl: tokenPlanUrl.url,
       qwenChatBaseUrl,
       openrouterBaseUrl: openrouterUrl.url,
+      localAsrBaseUrl: localAsrUrl.url,
     },
   };
 

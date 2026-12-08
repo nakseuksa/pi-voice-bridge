@@ -1,6 +1,7 @@
 import {
   BUILTIN_ENDPOINTS,
   resolveEndpointUrl,
+  resolveLocalEndpointUrl,
   type AudioProviderId,
   type SummarizerProviderId,
   type VoiceSettings,
@@ -14,6 +15,7 @@ import {
   type DashScopeClientConfig,
   type DashScopeProviderId,
 } from './dashscope.ts';
+import { createLocalHttpAsrProvider } from './local-http.ts';
 import {
   createOpenRouterAsrProvider,
   createOpenRouterSummarizerProvider,
@@ -175,10 +177,28 @@ export function buildProviders(options: BuildProvidersOptions): ProviderBundle {
     return openRouterCache;
   };
 
-  const asr: AsrProvider =
-    settings.asr.provider === 'openrouter'
-      ? createOpenRouterAsrProvider(getOpenRouter())
-      : createDashScopeAsrProvider(getDash(settings.asr.provider));
+  let asr: AsrProvider;
+  if (settings.asr.provider === 'local-http') {
+    const resolved = resolveLocalEndpointUrl(
+      env.LOCAL_ASR_BASE_URL,
+      settings.endpoints.localAsrBaseUrl,
+      BUILTIN_ENDPOINTS.localAsrBaseUrl,
+      'local ASR baseUrl',
+    );
+    if (resolved.diagnostic) warnings.push(resolved.diagnostic);
+    const localKey = env.LOCAL_ASR_API_KEY?.trim();
+    asr = createLocalHttpAsrProvider({
+      baseUrl: resolved.url,
+      model: settings.asr.model,
+      timeoutMs: settings.asr.timeoutMs,
+      ...(localKey ? { apiKey: localKey } : {}),
+      ...(fetchImpl ? { fetchImpl } : {}),
+    });
+  } else if (settings.asr.provider === 'openrouter') {
+    asr = createOpenRouterAsrProvider(getOpenRouter());
+  } else {
+    asr = createDashScopeAsrProvider(getDash(settings.asr.provider));
+  }
 
   const tts: TtsProvider =
     settings.tts.provider === 'openrouter'

@@ -13,6 +13,7 @@ import {
   createOpenRouterSummarizerProvider,
   createOpenRouterTtsProvider,
 } from '../src/providers/openrouter.ts';
+import { checkLocalAsrHealth, createLocalHttpAsrProvider } from '../src/providers/local-http.ts';
 import { createNoneSummarizerProvider, createPiSummarizerProvider } from '../src/providers/pi-summarizer.ts';
 import { buildProviders } from '../src/providers/registry.ts';
 import { ProviderError, sanitizeErrorMessage, secureDownloadAudioStream } from '../src/providers/types.ts';
@@ -304,5 +305,52 @@ describe('OpenRouter providers (grounded in EXP-1)', () => {
       maxTokens: 120,
     });
     assert.equal(await piSum.summarize({ text: 'Build succeeded cleanly' }), '摘要: Build succ');
+  });
+
+  it('supports local-http OpenAI-compatible ASR without cloud API keys and checks /health', async () => {
+    let seenUrl = '';
+    let seenModel = '';
+    const asr = createLocalHttpAsrProvider({
+      baseUrl: 'http://127.0.0.1:8787/v1',
+      model: 'sense-voice-small',
+      timeoutMs: 5000,
+      fetchImpl: async (url, init) => {
+        seenUrl = String(url);
+        const form = init?.body as FormData;
+        seenModel = String(form.get('model'));
+        return new Response(JSON.stringify({ text: '本地转写速度超快' }), { status: 200 });
+      },
+    });
+    const res = await asr.transcribe({ wav: new Uint8Array(64), durationMs: 800, language: 'auto' });
+    assert.equal(seenUrl, 'http://127.0.0.1:8787/v1/audio/transcriptions');
+    assert.equal(seenModel, 'sense-voice-small');
+    assert.equal(res.text, '本地转写速度超快');
+
+    const health = await checkLocalAsrHealth({
+      baseUrl: 'http://127.0.0.1:8787/v1',
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ ok: true, engine: 'sherpa-onnx', model: 'sense-voice-small' }), {
+          status: 200,
+        }),
+    });
+    assert.deepEqual(health, {
+      ok: true,
+      url: 'http://127.0.0.1:8787/v1',
+      engine: 'sherpa-onnx',
+      model: 'sense-voice-small',
+    });
+
+    // Registry allows local-http ASR + none summarizer + openrouter TTS without DASHSCOPE_API_KEY
+    const mixed = buildProviders({
+      settings: {
+        ...DEFAULT_SETTINGS,
+        asr: { ...DEFAULT_SETTINGS.asr, provider: 'local-http', model: 'sense-voice-small' },
+        summarizer: { ...DEFAULT_SETTINGS.summarizer, provider: 'none' },
+        tts: { ...DEFAULT_SETTINGS.tts, provider: 'openrouter', model: PROVIDER_PRESETS.openrouter.ttsModel },
+      },
+      env: { OPENROUTER_API_KEY: 'sk-or-valid-key' },
+    });
+    assert.equal(mixed.asr.id, 'local-http');
+    assert.equal(mixed.tts.id, 'openrouter');
   });
 });

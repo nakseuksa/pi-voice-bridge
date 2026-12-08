@@ -56,6 +56,7 @@
     "test:live": "PI_VOICE_LIVE_TEST=1 node --test test/live.smoke.test.ts",
     "pack:check": "npm pack --dry-run",
     "quality": "npm run typecheck && npm run build && npm test && npm run pack:check",
+    "local-asr": "uv run --script local-asr/server.py",
     "spike:exp1": "node scripts/spike-exp1-openrouter.ts",
     "spike:exp2": "node scripts/spike-exp2-ffplay.ts",
     "spike:exp4": "node scripts/spike-exp4-fluidvad.ts",

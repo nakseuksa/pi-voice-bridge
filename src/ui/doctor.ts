@@ -1,11 +1,14 @@
 import { createFfmpegMedia, type AudioMedia } from '../audio/media.ts';
+import { loadMergedEnv } from '../config/env-file.ts';
 import {
   BUILTIN_ENDPOINTS,
   loadSettings,
   resolveEndpointUrl,
+  resolveLocalEndpointUrl,
   type AudioProviderId,
   type VoiceSettings,
 } from '../config/settings.ts';
+import { checkLocalAsrHealth } from '../providers/local-http.ts';
 import { fetchOpenRouterAudioCatalog } from '../providers/openrouter.ts';
 import { buildProviders } from '../providers/registry.ts';
 import type { FetchLike } from '../providers/types.ts';
@@ -22,9 +25,20 @@ export async function runVoiceDoctor(options?: {
   readonly fetchImpl?: FetchLike;
   readonly probeCapture?: boolean;
 }): Promise<DoctorReport> {
-  const env = options?.env ?? process.env;
   const lines: string[] = [];
   let ok = true;
+
+  let env: Readonly<Record<string, string | undefined>>;
+  if (options?.env) {
+    env = options.env;
+  } else {
+    const merged = await loadMergedEnv(process.env);
+    env = merged.env;
+    lines.push(
+      `Env file: ${merged.path} (${merged.loaded ? `loaded ${String(merged.loadedKeys.length)} key(s)` : 'not found'})`,
+    );
+    for (const w of merged.warnings) lines.push(`  [warn] ${w}`);
+  }
 
   const loaded = await loadSettings(options?.settingsPath);
   const settings: VoiceSettings = loaded.settings;
@@ -81,6 +95,30 @@ export async function runVoiceDoctor(options?: {
   } catch (err) {
     ok = false;
     lines.push(`  [error] ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  // 2b. Local HTTP ASR health check when active
+  if (settings.asr.provider === 'local-http') {
+    const resolvedLocal = resolveLocalEndpointUrl(
+      env.LOCAL_ASR_BASE_URL,
+      settings.endpoints.localAsrBaseUrl,
+      BUILTIN_ENDPOINTS.localAsrBaseUrl,
+      'local ASR',
+    );
+    const health = await checkLocalAsrHealth({
+      baseUrl: resolvedLocal.url,
+      ...(options?.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+    });
+    if (health.ok) {
+      lines.push(
+        `Local ASR: ok (${health.url}${health.engine ? `, ${health.engine}` : ''}${health.model ? `/${health.model}` : ''})`,
+      );
+    } else {
+      ok = false;
+      lines.push(
+        `  [error] Local ASR unreachable at ${health.url} (${health.error ?? 'down'}). Start with: npm run local-asr`,
+      );
+    }
   }
 
   // 3. Optional OpenRouter catalog reachability check if OpenRouter is active or key is set

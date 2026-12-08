@@ -1,6 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { createFfmpegMedia, type AudioMedia } from '../src/audio/media.ts';
 import type { VadEngine } from '../src/audio/vad.ts';
+import { loadMergedEnv } from '../src/config/env-file.ts';
 import { loadSettings, readShortcutSync, type InputMode, type VoiceSettings } from '../src/config/settings.ts';
 import { VoiceController } from '../src/core/controller.ts';
 import { deriveStatusBadge, initialVoiceState, type VoiceState } from '../src/core/state.ts';
@@ -172,7 +173,14 @@ export default function piVoiceBridgeExtension(
     const settings = loaded.settings;
     activeSettings = settings;
 
-    const env = dependencies.env ?? process.env;
+    let env: Readonly<Record<string, string | undefined>>;
+    if (dependencies.env) {
+      env = dependencies.env;
+    } else {
+      const mergedEnv = await loadMergedEnv(process.env);
+      for (const w of mergedEnv.warnings) ctx.ui.notify(w, 'warning');
+      env = mergedEnv.env;
+    }
     let asr: AsrProvider;
     let summarizer: SummarizerProvider;
     let tts: TtsProvider;

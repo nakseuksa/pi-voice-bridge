@@ -58,20 +58,32 @@ export async function showVoiceSettingsPanel(
 
     if (selected === 'preset') {
       const presetChoice = await ui.select('Switch ASR + Summarizer + TTS preset', [
+        'local-openrouter (Local SenseVoice ASR + OpenRouter Sum/TTS)',
         'dashscope (Qwen Audio 3.0 + qwen-flash)',
         'qwen-token-plan (Qwen Audio 3.0 + qwen3.5-flash)',
         'openrouter (Qwen Audio 3.1 + Gemini 2.5 Flash Lite)',
       ]);
-      const id = presetChoice?.split(' ')[0] as AudioProviderId | undefined;
-      if (id && id in PROVIDER_PRESETS) {
-        const p = PROVIDER_PRESETS[id];
+      if (presetChoice?.startsWith('local-openrouter')) {
+        const p = PROVIDER_PRESETS.openrouter;
         draft = {
           ...draft,
-          asr: { ...draft.asr, provider: id, model: p.asrModel },
-          summarizer: { ...draft.summarizer, provider: id, model: p.summarizerModel },
-          tts: { ...draft.tts, provider: id, model: p.ttsModel, voice: p.ttsVoice },
+          asr: { ...draft.asr, provider: 'local-http', model: 'sense-voice-small' },
+          summarizer: { ...draft.summarizer, provider: 'openrouter', model: p.summarizerModel },
+          tts: { ...draft.tts, provider: 'openrouter', model: p.ttsModel, voice: p.ttsVoice },
         };
         dirty = true;
+      } else {
+        const id = presetChoice?.split(' ')[0] as AudioProviderId | undefined;
+        if (id && id in PROVIDER_PRESETS) {
+          const p = PROVIDER_PRESETS[id];
+          draft = {
+            ...draft,
+            asr: { ...draft.asr, provider: id, model: p.asrModel },
+            summarizer: { ...draft.summarizer, provider: id, model: p.summarizerModel },
+            tts: { ...draft.tts, provider: id, model: p.ttsModel, voice: p.ttsVoice },
+          };
+          dirty = true;
+        }
       }
       continue;
     }
@@ -123,9 +135,20 @@ export async function showVoiceSettingsPanel(
     }
 
     if (selected === 'asr') {
-      const provider = await ui.select('ASR provider', ['dashscope', 'qwen-token-plan', 'openrouter']);
-      if (provider === 'dashscope' || provider === 'qwen-token-plan' || provider === 'openrouter') {
-        const defaultModel = PROVIDER_PRESETS[provider].asrModel;
+      const provider = await ui.select('ASR provider', [
+        'local-http',
+        'dashscope',
+        'qwen-token-plan',
+        'openrouter',
+      ]);
+      if (
+        provider === 'local-http' ||
+        provider === 'dashscope' ||
+        provider === 'qwen-token-plan' ||
+        provider === 'openrouter'
+      ) {
+        const defaultModel =
+          provider === 'local-http' ? 'sense-voice-small' : PROVIDER_PRESETS[provider].asrModel;
         const model = await ui.input('ASR model', provider === draft.asr.provider ? draft.asr.model : defaultModel);
         const language = await ui.input('ASR language ("auto", "zh", "en")', draft.asr.language);
         draft = {

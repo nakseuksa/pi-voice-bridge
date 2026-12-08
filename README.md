@@ -18,7 +18,7 @@ Pipeline:
   - `QWEN_TOKEN_PLAN_API_KEY` (`sk-sp-...` for Qwen Token Plan; optional `QWEN_TOKEN_PLAN_BASE_URL`, default `https://token-plan.maas.qianwenaiapi.com`)
   - `OPENROUTER_API_KEY` (OpenRouter unified ASR / Chat / TTS)
 
-> **Security**: Never place API keys inside `settings.json`. Credentials are read strictly from environment variables.
+> **Security**: Never place API keys inside `settings.json`. Export them in your shell or place them in `~/.config/pi-voice-bridge/.env` (`chmod 600`). Shell-exported variables always override `.env`.
 
 ## Install
 
@@ -77,6 +77,18 @@ Inside Pi TUI:
 - **SSH sessions**: Audio capture and playback run on the remote host where Pi runs.
 - **Headphones**: Half-duplex VAD (`duplex: "half"`, default) prevents speaker echo loops; if you enable full-duplex barge-in (`duplex: "full"`), use headphones.
 - **Missing `ffplay`**: Set `audio.playbackCommand` in `~/.config/pi-voice-bridge/settings.json`, e.g. `["mpv", "--no-video", "--really-quiet", "-"]`.
+
+## Local Fast ASR (Optional, ~100ms on CPU)
+
+For sub-200ms offline transcription with zero network latency, run the bundled `uv` + `sherpa-onnx` server (SenseVoice-Small INT8 ONNX, auto-downloads ~230 MB on first run):
+
+```sh
+cd /path/to/pi-voice-bridge
+npm run local-asr
+# Optional: LOCAL_ASR_MODEL=paraformer-bilingual LOCAL_ASR_THREADS=4 npm run local-asr
+```
+
+Then in Pi run `/voice settings` → `Quick switch all providers` → `local-openrouter` (or set `asr.provider` to `"local-http"` and `endpoints.localAsrBaseUrl` to `"http://127.0.0.1:8787/v1"`). Also compatible with `faster-whisper-server` / `speaches` and `whisper.cpp` `whisper-server`.
 
 ## Development & Verification
 

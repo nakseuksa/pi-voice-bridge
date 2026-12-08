@@ -1,7 +1,14 @@
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import type { TtsAudioStream } from '../audio/media.ts';
-import type { AudioFormat, AudioProviderId, SummarizerProviderId } from '../config/settings.ts';
+import type {
+  AsrProviderId,
+  AudioFormat,
+  AudioProviderId,
+  SummarizerProviderId,
+} from '../config/settings.ts';
+
+export type AnyProviderId = AsrProviderId | SummarizerProviderId;
 
 export type ProviderErrorCode =
   | 'auth'
@@ -15,13 +22,13 @@ export type ProviderErrorCode =
 
 export class ProviderError extends Error {
   readonly code: ProviderErrorCode;
-  readonly provider: SummarizerProviderId;
+  readonly provider: AnyProviderId;
   readonly status?: number;
   readonly retryAfterMs?: number;
 
   constructor(options: {
     readonly code: ProviderErrorCode;
-    readonly provider: SummarizerProviderId;
+    readonly provider: AnyProviderId;
     readonly message: string;
     readonly status?: number;
     readonly retryAfterMs?: number;
@@ -51,7 +58,7 @@ export interface AsrResult {
 }
 
 export interface AsrProvider {
-  readonly id: AudioProviderId;
+  readonly id: AsrProviderId;
   transcribe(request: AsrRequest): Promise<AsrResult>;
 }
 
@@ -117,7 +124,7 @@ export function parseRetryAfterMs(headerValue: string | null): number | undefine
 }
 
 export function classifyHttpError(
-  provider: SummarizerProviderId,
+  provider: AnyProviderId,
   status: number,
   bodyText: string,
   retryAfterHeader?: string | null,
@@ -150,7 +157,7 @@ export function classifyHttpError(
 }
 
 export function wrapFetchError(
-  provider: SummarizerProviderId,
+  provider: AnyProviderId,
   err: unknown,
   userSignal?: AbortSignal,
 ): ProviderError {
