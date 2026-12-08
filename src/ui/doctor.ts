@@ -1,0 +1,141 @@
+import { createFfmpegMedia, type AudioMedia } from '../audio/media.ts';
+import {
+  BUILTIN_ENDPOINTS,
+  loadSettings,
+  resolveEndpointUrl,
+  type AudioProviderId,
+  type VoiceSettings,
+} from '../config/settings.ts';
+import { fetchOpenRouterAudioCatalog } from '../providers/openrouter.ts';
+import { buildProviders } from '../providers/registry.ts';
+import type { FetchLike } from '../providers/types.ts';
+
+export interface DoctorReport {
+  readonly lines: readonly string[];
+  readonly ok: boolean;
+}
+
+export async function runVoiceDoctor(options?: {
+  readonly settingsPath?: string;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly media?: AudioMedia;
+  readonly fetchImpl?: FetchLike;
+  readonly probeCapture?: boolean;
+}): Promise<DoctorReport> {
+  const env = options?.env ?? process.env;
+  const lines: string[] = [];
+  let ok = true;
+
+  const loaded = await loadSettings(options?.settingsPath);
+  const settings: VoiceSettings = loaded.settings;
+  lines.push(`Settings: ${loaded.path} (${loaded.loaded ? 'loaded' : 'defaults'})`);
+  for (const d of loaded.diagnostics) {
+    lines.push(`  [warn] ${d}`);
+  }
+
+  // 1. Audio binaries & 350ms test capture probe
+  const ownedMedia = !options?.media;
+  const media =
+    options?.media ??
+    createFfmpegMedia({
+      captureCommand: settings.audio.captureCommand,
+      playbackCommand: settings.audio.playbackCommand,
+      env,
+    });
+
+  try {
+    const diag = await media.diagnose({ probeCapture: options?.probeCapture ?? true });
+    lines.push(
+      `Audio: backend=${diag.backend}, ffmpeg=${diag.ffmpegAvailable ? 'ok' : 'MISSING'}, ffplay=${diag.ffplayAvailable ? 'ok' : 'MISSING'}`,
+    );
+    if (!diag.ffmpegAvailable || !diag.ffplayAvailable) ok = false;
+    if (diag.captureProbeOk !== undefined) {
+      lines.push(
+        `Capture probe (350ms): ${diag.captureProbeOk ? `ok (${String(diag.captureProbeBytes ?? 0)} bytes)` : 'FAILED'}`,
+      );
+      if (!diag.captureProbeOk) ok = false;
+    }
+    for (const w of diag.warnings) lines.push(`  [warn] ${w}`);
+  } finally {
+    if (ownedMedia) await media.close().catch(() => {});
+  }
+
+  // 2. Environment variables & Provider registry checks
+  const envSummary = (
+    [
+      ['dashscope', 'DASHSCOPE_API_KEY'],
+      ['qwen-token-plan', 'QWEN_TOKEN_PLAN_API_KEY'],
+      ['openrouter', 'OPENROUTER_API_KEY'],
+    ] as readonly [AudioProviderId, string][]
+  )
+    .map(([id, key]) => `${id}:${env[key]?.trim() ? 'set' : 'unset'}`)
+    .join(', ');
+  lines.push(`Env keys: ${envSummary}`);
+
+  try {
+    const bundle = buildProviders({ settings, env, ...(options?.fetchImpl ? { fetchImpl: options.fetchImpl } : {}) });
+    lines.push(
+      `Active pipeline: ASR=${settings.asr.provider}/${settings.asr.model}, Sum=${settings.summarizer.provider}/${settings.summarizer.model}, TTS=${settings.tts.provider}/${settings.tts.model} (voice=${settings.tts.voice ?? 'omitted'})`,
+    );
+    for (const w of bundle.warnings) lines.push(`  [warn] ${w}`);
+  } catch (err) {
+    ok = false;
+    lines.push(`  [error] ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  // 3. Optional OpenRouter catalog reachability check if OpenRouter is active or key is set
+  const orKey = env.OPENROUTER_API_KEY?.trim();
+  const usesOr =
+    settings.asr.provider === 'openrouter' ||
+    settings.summarizer.provider === 'openrouter' ||
+    settings.tts.provider === 'openrouter';
+  if (usesOr && orKey) {
+    const resolved = resolveEndpointUrl(
+      env.OPENROUTER_BASE_URL,
+      settings.endpoints.openrouterBaseUrl,
+      BUILTIN_ENDPOINTS.openrouterBaseUrl,
+      'openrouter',
+    );
+    try {
+      const catalog = await fetchOpenRouterAudioCatalog({
+        apiKey: orKey,
+        baseUrl: resolved.url,
+        ...(options?.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+        forceRefresh: true,
+      });
+      const asrFound =
+        settings.asr.provider !== 'openrouter' ||
+        catalog.transcriptionModels.includes(settings.asr.model);
+      const ttsEntry = catalog.speechModels.find((m) => m.id === settings.tts.model);
+      lines.push(
+        `OpenRouter catalog: ${String(catalog.transcriptionModels.length)} ASR models, ${String(catalog.speechModels.length)} TTS models`,
+      );
+      if (!asrFound) {
+        lines.push(`  [warn] Configured OpenRouter ASR model "${settings.asr.model}" not listed in catalog.`);
+      }
+      if (settings.tts.provider === 'openrouter' && !ttsEntry) {
+        lines.push(`  [warn] Configured OpenRouter TTS model "${settings.tts.model}" not listed in catalog.`);
+      } else if (
+        settings.tts.provider === 'openrouter' &&
+        ttsEntry &&
+        ttsEntry.voices.length > 0 &&
+        settings.tts.voice &&
+        !ttsEntry.voices.includes(settings.tts.voice)
+      ) {
+        lines.push(
+          `  [warn] Voice "${settings.tts.voice}" not listed for ${ttsEntry.id} (sample: ${ttsEntry.voices.slice(0, 5).join(', ')}).`,
+        );
+      }
+    } catch (err) {
+      ok = false;
+      lines.push(`  [error] OpenRouter catalog check failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  // 4. Data flow disclosure summary
+  lines.push(
+    `Data flow: audio -> ${settings.asr.provider}; long reply -> ${settings.summarizer.provider} (redact=${String(settings.privacy.redactSecretsBeforeSummary)}); speech -> ${settings.tts.provider}`,
+  );
+
+  return { lines, ok };
+}

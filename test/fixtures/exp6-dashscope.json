@@ -1,0 +1,89 @@
+{
+  "probe": "EXP-6",
+  "testedAt": "2026-12-08T08:36:00.383Z",
+  "results": [
+    {
+      "id": "qwen-token-plan",
+      "rootUrl": "https://token-plan.maas.qianwenaiapi.com",
+      "chatBaseUrl": "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1",
+      "asr_audio_field": {
+        "url": "https://token-plan.maas.qianwenaiapi.com/api/v1/services/aigc/multimodal-generation/generation",
+        "status": 429,
+        "contentType": "application/json",
+        "body": {
+          "code": "Throttling.AllocationQuota",
+          "message": "Your token-plan 1-month quota has been exhausted. The quota will reset at 12-10 16:00:00 UTC.",
+          "request_id": "fa18f7b5-6ce2-9cf9-9204-e4934e619e92"
+        }
+      },
+      "asr_input_audio_field": {
+        "url": "https://token-plan.maas.qianwenaiapi.com/api/v1/services/aigc/multimodal-generation/generation",
+        "status": 429,
+        "contentType": "application/json",
+        "body": {
+          "code": "Throttling.AllocationQuota",
+          "message": "Your token-plan 1-month quota has been exhausted. The quota will reset at 12-10 16:00:00 UTC.",
+          "request_id": "9e06341f-a89f-9638-af9a-904d408e97e3"
+        }
+      },
+      "tts_plain_longanlingxin": {
+        "model": "qwen-audio-3.0-tts-plus",
+        "url": "https://token-plan.maas.qianwenaiapi.com/api/v1/services/audio/tts/SpeechSynthesizer",
+        "status": 429,
+        "contentType": "application/json",
+        "body": {
+          "code": "Throttling.AllocationQuota",
+          "message": "Your token-plan 1-month quota has been exhausted. The quota will reset at 12-10 16:00:00 UTC.",
+          "request_id": "46d9142f-4b57-925f-9ad2-0667403f807d"
+        }
+      },
+      "tts_plain_longanhuan_v3.1": {
+        "model": "qwen-audio-3.0-tts-plus",
+        "url": "https://token-plan.maas.qianwenaiapi.com/api/v1/services/audio/tts/SpeechSynthesizer",
+        "status": 429,
+        "contentType": "application/json",
+        "body": {
+          "code": "Throttling.AllocationQuota",
+          "message": "Your token-plan 1-month quota has been exhausted. The quota will reset at 12-10 16:00:00 UTC.",
+          "request_id": "a48685d6-793b-9407-985f-a7bec7ad979e"
+        }
+      },
+      "tts_plain_longanhuan_v3.6": {
+        "model": "qwen-audio-3.0-tts-plus",
+        "url": "https://token-plan.maas.qianwenaiapi.com/api/v1/services/audio/tts/SpeechSynthesizer",
+        "status": 429,
+        "contentType": "application/json",
+        "body": {
+          "code": "Throttling.AllocationQuota",
+          "message": "Your token-plan 1-month quota has been exhausted. The quota will reset at 12-10 16:00:00 UTC.",
+          "request_id": "a568e59c-3780-9ad4-acf1-180884a56734"
+        }
+      },
+      "tts_sse": {
+        "model": "qwen-audio-3.0-tts-plus",
+        "url": "https://token-plan.maas.qianwenaiapi.com/api/v1/services/audio/tts/SpeechSynthesizer",
+        "status": 429,
+        "contentType": "application/json",
+        "body": {
+          "code": "Throttling.AllocationQuota",
+          "message": "Your token-plan 1-month quota has been exhausted. The quota will reset at 12-10 16:00:00 UTC.",
+          "request_id": "251219e5-973e-95cf-b0f6-35c9473940bc"
+        }
+      },
+      "summarizer": {
+        "model": "qwen-flash",
+        "url": "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1/chat/completions",
+        "status": 404,
+        "contentType": "application/json",
+        "body": {
+          "error": {
+            "message": "Model not exist.",
+            "id": "56b53f74-6d1e-9f33-8922-bc1f57f0f2ca",
+            "type": "invalid_request_error",
+            "code": "model_not_found"
+          }
+        }
+      }
+    }
+  ]
+}

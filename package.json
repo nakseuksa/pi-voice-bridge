@@ -1,0 +1,64 @@
+{
+  "name": "pi-voice-bridge",
+  "version": "0.1.0",
+  "description": "Decoupled cloud ASR + spoken summary + streaming TTS voice extension for Pi",
+  "license": "MIT",
+  "type": "module",
+  "keywords": [
+    "pi-package",
+    "pi",
+    "voice",
+    "dashscope",
+    "openrouter",
+    "silero-vad"
+  ],
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "files": [
+    "dist/src",
+    "dist/extensions",
+    "README.md",
+    "LICENSE"
+  ],
+  "pi": {
+    "extensions": [
+      "./dist/extensions/voice.js"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": ">=1.7.0",
+    "@earendil-works/pi-tui": ">=1.7.0"
+  },
+  "peerDependenciesMeta": {
+    "@earendil-works/pi-coding-agent": {
+      "optional": true
+    },
+    "@earendil-works/pi-tui": {
+      "optional": true
+    }
+  },
+  "dependencies": {
+    "@fluidinference/fluidvad": "latest"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "^1.7.0",
+    "@earendil-works/pi-tui": "^1.7.0",
+    "@types/node": "^22.19.0",
+    "typescript": "^5.8.3"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc",
+    "prepare": "npm run build",
+    "test": "node --test test/*.test.ts",
+    "test:dist": "node --test dist/test/*.test.js",
+    "test:live": "PI_VOICE_LIVE_TEST=1 node --test test/live.smoke.test.ts",
+    "pack:check": "npm pack --dry-run",
+    "quality": "npm run typecheck && npm run build && npm test && npm run pack:check",
+    "spike:exp1": "node scripts/spike-exp1-openrouter.ts",
+    "spike:exp2": "node scripts/spike-exp2-ffplay.ts",
+    "spike:exp4": "node scripts/spike-exp4-fluidvad.ts",
+    "spike:exp6": "node scripts/spike-exp6-dashscope.ts"
+  }
+}

@@ -1,0 +1,54 @@
+{
+  "recordedAt": "2026-12-08",
+  "environment": {
+    "node": "v26.13.1",
+    "npm": "11.20.0",
+    "ffmpeg": "9.1",
+    "fluidvad": "0.2.0",
+    "piCodingAgentTypes": "1.8.0"
+  },
+  "exp2_ffplay": {
+    "status": "PASS",
+    "streamingWav24k": { "exitCode": 0, "writeDurationMs": 785, "exitAfterEofMs": 1241 },
+    "streamingWav16k": { "exitCode": 0, "writeDurationMs": 784, "exitAfterEofMs": 1183 },
+    "streamingMp3_24k": { "exitCode": 0, "writeDurationMs": 603, "exitAfterEofMs": 1224 },
+    "engineeringFindings": [
+      "44B streaming WAV header (0xFFFFFFFF) works natively on FFmpeg/ffplay 9.1 without raw demuxer flags.",
+      "ffplay exits with code 0 even when audio open fails; media.ts must inspect stderr for 'audio open failed' / 'Failed to open' / 'Invalid data found'.",
+      "Pass '-nostats' to ffplay alongside '-nodisp -autoexit -loglevel error' to suppress terminal status escape sequences on stderr."
+    ]
+  },
+  "exp4_fluidvad": {
+    "status": "PASS",
+    "frameSize": 512,
+    "coldStartMs": 182.03,
+    "frameLatencyMs": { "avg": 0.586, "p95": 0.728, "max": 11.019 },
+    "probabilities": {
+      "silencePre": 0.0089,
+      "click": 0.0062,
+      "harmonic": 0.9638,
+      "silencePostLast5": 0.02
+    },
+    "exposesLastProbability": true,
+    "engineeringFindings": [
+      "FluidVad exposes both push(Float32Array): VadEvent[] and readonly lastProbability: number; UtteranceSegmenter can drive custom hysteresis and full-duplex barge-in thresholds directly.",
+      "Remember to call ev.free() on returned VadEvent instances and vad.free() on teardown to avoid WASM heap leaks."
+    ]
+  },
+  "exp3_staticTypes": {
+    "status": "PARTIAL_STATIC_VERIFIED",
+    "verifiedInPiCodingAgent1_8_0": {
+      "ui_getEditorText": true,
+      "ui_setEditorText": true,
+      "ui_onTerminalInput": true,
+      "sendUserMessage": "sendUserMessage(content, { deliverAs?: 'steer' | 'followUp', expandPromptTemplates?: boolean }): void",
+      "agent_end": "{ type: 'agent_end', messages: AgentMessage[] }",
+      "agent_settled": "{ type: 'agent_settled', aborted: boolean }",
+      "input": "{ type: 'input', text: string, source: 'interactive' | 'rpc' | 'extension', streamingBehavior?: 'steer' | 'followUp' }",
+      "registerEntryRenderer": true,
+      "registerShortcut": true,
+      "modelRegistry_complete": "complete(model, context, options): Promise<AssistantMessage>"
+    },
+    "remainingRuntimeCheck": "Run scripts/spike-exp3-pi-probe.ts in actual Pi TUI to confirm multi-turn event order, sendUserMessage source === 'extension', and Ctrl+Alt+V / Esc terminal handling (EXP-3 & EXP-5)."
+  }
+}

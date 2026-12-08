@@ -1,0 +1,434 @@
+import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
+import { createFfmpegMedia, type AudioMedia } from '../src/audio/media.ts';
+import type { VadEngine } from '../src/audio/vad.ts';
+import { loadSettings, readShortcutSync, type InputMode, type VoiceSettings } from '../src/config/settings.ts';
+import { VoiceController } from '../src/core/controller.ts';
+import { deriveStatusBadge, initialVoiceState, type VoiceState } from '../src/core/state.ts';
+import type { PiCompleteFn } from '../src/providers/pi-summarizer.ts';
+import { buildProviders } from '../src/providers/registry.ts';
+import type { AsrProvider, FetchLike, SummarizerProvider, TtsProvider } from '../src/providers/types.ts';
+import { runVoiceDoctor } from '../src/ui/doctor.ts';
+import { showVoiceMenu } from '../src/ui/menu.ts';
+import { UTTERANCE_ENTRY_TYPE, tryRegisterUtteranceRenderer } from '../src/ui/renderer.ts';
+import { showVoiceSettingsPanel } from '../src/ui/settings-panel.ts';
+
+export const STATUS_KEY = 'pi-voice-bridge';
+
+export interface VoiceExtensionDependencies {
+  readonly settings?: VoiceSettings;
+  readonly settingsPath?: string;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly media?: AudioMedia;
+  readonly asr?: AsrProvider;
+  readonly summarizer?: SummarizerProvider;
+  readonly tts?: TtsProvider;
+  readonly createVadEngine?: (threshold: number) => VadEngine;
+  readonly fetchImpl?: FetchLike;
+  readonly now?: () => number;
+}
+
+function isTuiContext(ctx: ExtensionContext): boolean {
+  if (typeof ctx.mode === 'string') return ctx.mode === 'tui';
+  return Boolean(ctx.hasUI);
+}
+
+function formatShortcutDisplay(shortcut: string): string {
+  return shortcut
+    .split('+')
+    .map((part) => (part.length > 0 ? part[0]!.toUpperCase() + part.slice(1) : part))
+    .join('+');
+}
+
+function buildPiCompleteCallback(ctx: ExtensionContext): PiCompleteFn | undefined {
+  const registry = ctx.modelRegistry;
+  const activeModel = ctx.model;
+  if (!registry || typeof registry.complete !== 'function' || !activeModel) return undefined;
+
+  return async ({ systemPrompt, userText, maxTokens, signal }) => {
+    const response = await registry.complete(
+      activeModel,
+      {
+        systemPrompt,
+        messages: [{ role: 'user', content: userText, timestamp: Date.now() }],
+      },
+      { maxTokens, signal },
+    );
+    const content = response.content;
+    if (Array.isArray(content)) {
+      return content
+        .filter(
+          (b): b is { type: 'text'; text: string } =>
+            typeof b === 'object' &&
+            b !== null &&
+            (b as { type?: unknown }).type === 'text' &&
+            typeof (b as { text?: unknown }).text === 'string',
+        )
+        .map((b) => b.text)
+        .join('')
+        .trim();
+    }
+    return '';
+  };
+}
+
+export default function piVoiceBridgeExtension(
+  pi: ExtensionAPI,
+  dependencies: VoiceExtensionDependencies = {},
+): void {
+  // Zero heavy work at factory time: no subprocess spawns, no WASM load, no HTTP calls.
+  let activeSettings: VoiceSettings | null = dependencies.settings ?? null;
+  let activeMedia: AudioMedia | null = null;
+  let ownsMedia = false;
+  let controller: VoiceController | null = null;
+  let currentCtx: ExtensionContext | null = null;
+  let unsubTerminalInput: (() => void) | null = null;
+  let cycleMessages: unknown[] = [];
+  let disclosedThisSession = false;
+
+  const syncKillHandler = () => {
+    activeMedia?.killSync();
+  };
+
+  function publishStatus(ctx: ExtensionContext, state: VoiceState): void {
+    const settings = activeSettings;
+    if (!settings || !settings.showStatusLine) {
+      ctx.ui.setStatus(STATUS_KEY, undefined);
+      ctx.ui.setWidget(STATUS_KEY, undefined);
+      return;
+    }
+    const badge = deriveStatusBadge(state, {
+      shortcutLabel: formatShortcutDisplay(settings.shortcut),
+      duplex: settings.vad.duplex,
+      maxRecordingMs: settings.manual.maxRecordingMs,
+      nowMs: dependencies.now ? dependencies.now() : Date.now(),
+    });
+    ctx.ui.setStatus(STATUS_KEY, badge);
+    ctx.ui.setWidget(STATUS_KEY, badge ? [badge] : undefined);
+  }
+
+  function detachEscapeListener(): void {
+    unsubTerminalInput?.();
+    unsubTerminalInput = null;
+  }
+
+  function attachEscapeListener(ctx: ExtensionContext): void {
+    detachEscapeListener();
+    if (typeof ctx.ui.onTerminalInput !== 'function') return;
+    unsubTerminalInput = ctx.ui.onTerminalInput((data: string) => {
+      // Intercept bare Escape ONLY while manual recording is active so Pi's own Esc (abort agent) stays untouched otherwise.
+      if (
+        data === '\x1b' &&
+        controller &&
+        controller.state.lifecycle === 'active' &&
+        controller.state.mode === 'manual' &&
+        (controller.state.capture === 'starting' || controller.state.capture === 'recording')
+      ) {
+        void controller.cancelRecording();
+        return { consume: true };
+      }
+      return undefined;
+    });
+  }
+
+  async function teardownSession(): Promise<void> {
+    detachEscapeListener();
+    process.off('exit', syncKillHandler);
+    const prevController = controller;
+    const prevMedia = activeMedia;
+    const shouldCloseMedia = ownsMedia;
+    controller = null;
+    activeMedia = null;
+    ownsMedia = false;
+    cycleMessages = [];
+
+    if (prevController) {
+      await prevController.stop().catch(() => {});
+    }
+    if (shouldCloseMedia && prevMedia) {
+      await prevMedia.close().catch(() => {});
+    }
+    if (currentCtx && isTuiContext(currentCtx)) {
+      currentCtx.ui.setStatus(STATUS_KEY, undefined);
+      currentCtx.ui.setWidget(STATUS_KEY, undefined);
+    }
+  }
+
+  async function ensureStarted(ctx: ExtensionContext, modeOverride?: InputMode): Promise<VoiceController | null> {
+    currentCtx = ctx;
+    if (!isTuiContext(ctx)) {
+      ctx.ui.notify('Pi Voice Bridge requires interactive TUI mode.', 'warning');
+      return null;
+    }
+    if (controller && controller.state.lifecycle === 'active') {
+      return controller;
+    }
+
+    const loaded = dependencies.settings
+      ? { settings: dependencies.settings, diagnostics: [] as readonly string[] }
+      : await loadSettings(dependencies.settingsPath);
+    for (const d of loaded.diagnostics) {
+      ctx.ui.notify(d, 'warning');
+    }
+    const settings = loaded.settings;
+    activeSettings = settings;
+
+    const env = dependencies.env ?? process.env;
+    let asr: AsrProvider;
+    let summarizer: SummarizerProvider;
+    let tts: TtsProvider;
+
+    if (dependencies.asr && dependencies.summarizer && dependencies.tts) {
+      asr = dependencies.asr;
+      summarizer = dependencies.summarizer;
+      tts = dependencies.tts;
+    } else {
+      try {
+        const piComplete = settings.summarizer.provider === 'pi' ? buildPiCompleteCallback(ctx) : undefined;
+        if (settings.summarizer.provider === 'pi' && ctx.model?.reasoning) {
+          ctx.ui.notify(
+            `Active Pi model "${ctx.model.id}" is a reasoning model; voice summaries may have higher latency.`,
+            'warning',
+          );
+        }
+        const bundle = buildProviders({
+          settings,
+          env,
+          ...(piComplete ? { piComplete } : {}),
+          ...(dependencies.fetchImpl ? { fetchImpl: dependencies.fetchImpl } : {}),
+        });
+        for (const w of bundle.warnings) ctx.ui.notify(w, 'warning');
+        asr = dependencies.asr ?? bundle.asr;
+        summarizer = dependencies.summarizer ?? bundle.summarizer;
+        tts = dependencies.tts ?? bundle.tts;
+      } catch (err) {
+        ctx.ui.notify(err instanceof Error ? err.message : String(err), 'error');
+        return null;
+      }
+    }
+
+    if (!disclosedThisSession) {
+      disclosedThisSession = true;
+      if (env.SSH_CONNECTION || env.SSH_TTY) {
+        ctx.ui.notify(
+          'SSH session detected: audio capture and playback run on the remote host.',
+          'warning',
+        );
+      }
+    }
+
+    const media =
+      dependencies.media ??
+      createFfmpegMedia({
+        captureCommand: settings.audio.captureCommand,
+        playbackCommand: settings.audio.playbackCommand,
+        env,
+      });
+    activeMedia = media;
+    ownsMedia = !dependencies.media;
+
+    process.off('exit', syncKillHandler);
+    process.on('exit', syncKillHandler);
+    attachEscapeListener(ctx);
+
+    const nextController = new VoiceController({
+      settings,
+      media,
+      asr,
+      summarizer,
+      tts,
+      ...(dependencies.createVadEngine ? { createVadEngine: dependencies.createVadEngine } : {}),
+      ...(dependencies.now ? { now: dependencies.now } : {}),
+      host: {
+        sendVoiceMessage(text, meta) {
+          const busy = !ctx.isIdle() || ctx.hasPendingMessages();
+          const deliverAs =
+            busy && (meta.busyDelivery === 'followUp' || meta.busyDelivery === 'steer')
+              ? meta.busyDelivery
+              : undefined;
+          pi.sendUserMessage(text, deliverAs ? { deliverAs } : undefined);
+          if (typeof pi.appendEntry === 'function') {
+            pi.appendEntry(UTTERANCE_ENTRY_TYPE, {
+              mode: meta.mode,
+              durationMs: meta.durationMs,
+              preview: text.slice(0, 120),
+            });
+          }
+        },
+        fillEditor(text) {
+          const existing = typeof ctx.ui.getEditorText === 'function' ? ctx.ui.getEditorText() : '';
+          const combined = existing.trim().length > 0 ? `${existing}\n${text}` : text;
+          ctx.ui.setEditorText(combined);
+          ctx.ui.notify('Voice transcript placed in editor — press Enter to send.', 'info');
+        },
+        onStateChange(state) {
+          publishStatus(ctx, state);
+        },
+        notify(message, level) {
+          ctx.ui.notify(message, level);
+        },
+        beep() {
+          process.stdout.write('\x07');
+        },
+      },
+    });
+
+    controller = nextController;
+    await nextController.start(modeOverride);
+    return nextController;
+  }
+
+  // Register custom entry renderer asynchronously when Pi loads the extension
+  void tryRegisterUtteranceRenderer(
+    typeof pi.registerEntryRenderer === 'function'
+      ? pi.registerEntryRenderer.bind(pi)
+      : undefined,
+  );
+
+  // Register configured shortcut (default alt+m); reads settings.json synchronously so /reload applies saved keybindings
+  const configuredShortcut =
+    dependencies.settings?.shortcut ?? readShortcutSync(dependencies.settingsPath);
+  const shortcutId = configuredShortcut as Parameters<ExtensionAPI['registerShortcut']>[0];
+  if (typeof pi.registerShortcut === 'function') {
+    pi.registerShortcut(shortcutId, {
+      description: 'Pi Voice Bridge: toggle manual recording or mute VAD',
+      handler: async (ctx) => {
+        if (!isTuiContext(ctx)) return;
+        const active = await ensureStarted(ctx);
+        if (!active) return;
+        await active.toggleTalk();
+      },
+    });
+  }
+
+  pi.registerCommand('voice', {
+    description: 'Pi Voice Bridge: start, stop, talk, mode, mute, settings, doctor',
+    getArgumentCompletions: (prefix) => {
+      const subs = ['start', 'stop', 'talk', 'mode', 'mute', 'settings', 'doctor'];
+      const matches = subs.filter((s) => s.startsWith(prefix)).map((value) => ({ value, label: value }));
+      return matches.length > 0 ? matches : null;
+    },
+    handler: async (args, ctx) => {
+      currentCtx = ctx;
+      if (!isTuiContext(ctx)) {
+        ctx.ui.notify('Pi Voice Bridge requires interactive TUI mode.', 'warning');
+        return;
+      }
+
+      const parts = args.trim().split(/\s+/).filter(Boolean);
+      let sub = parts[0] ?? '';
+
+      if (!sub) {
+        const state = controller?.state ?? initialVoiceState(activeSettings?.inputMode ?? 'manual');
+        const picked = await showVoiceMenu(
+          ctx.ui,
+          state,
+          formatShortcutDisplay(activeSettings?.shortcut ?? configuredShortcut),
+        );
+        if (!picked) return;
+        sub = picked;
+      }
+
+      if (sub === 'stop') {
+        await teardownSession();
+        ctx.ui.notify('Voice session stopped.', 'info');
+        return;
+      }
+
+      if (sub === 'doctor') {
+        const report = await runVoiceDoctor({
+          ...(dependencies.settingsPath ? { settingsPath: dependencies.settingsPath } : {}),
+          ...(dependencies.env ? { env: dependencies.env } : {}),
+          ...(dependencies.media ? { media: dependencies.media } : {}),
+          ...(dependencies.fetchImpl ? { fetchImpl: dependencies.fetchImpl } : {}),
+        });
+        ctx.ui.notify(report.lines.join('\n'), report.ok ? 'info' : 'warning');
+        return;
+      }
+
+      if (sub === 'settings') {
+        const result = await showVoiceSettingsPanel(ctx.ui, dependencies.settingsPath, {
+          sessionLive: Boolean(controller && controller.state.lifecycle === 'active'),
+        });
+        if (!result.saved) return;
+        activeSettings = result.settings;
+        if (result.restart) {
+          await teardownSession();
+          await ensureStarted(ctx);
+        } else if (controller) {
+          publishStatus(ctx, controller.state);
+        }
+        return;
+      }
+
+      if (sub === 'start') {
+        await ensureStarted(ctx);
+        return;
+      }
+
+      if (sub === 'talk') {
+        const active = await ensureStarted(ctx, 'manual');
+        if (active) await active.toggleTalk();
+        return;
+      }
+
+      if (sub === 'mute') {
+        if (!controller || controller.state.lifecycle !== 'active') {
+          ctx.ui.notify('Voice session is not active.', 'warning');
+          return;
+        }
+        await controller.toggleMute();
+        return;
+      }
+
+      if (sub === 'mode') {
+        const rawMode = parts[1];
+        const nextMode: InputMode | undefined =
+          rawMode === 'manual' || rawMode === 'vad' ? rawMode : undefined;
+        const active = await ensureStarted(ctx);
+        if (!active) return;
+        await active.switchMode(nextMode);
+        ctx.ui.notify(`Voice input mode: ${active.state.mode}`, 'info');
+        return;
+      }
+
+      ctx.ui.notify(`Unknown /voice subcommand "${sub}". Use: start, stop, talk, mode, mute, settings, doctor.`, 'warning');
+    },
+  });
+
+  pi.on('session_start', async (_event, ctx) => {
+    currentCtx = ctx;
+    cycleMessages = [];
+  });
+
+  pi.on('input', (event, ctx) => {
+    currentCtx = ctx;
+    if (!controller || controller.state.lifecycle !== 'active') return;
+    // INV-1 & INV-2: Any non-extension input (interactive typing or RPC) suppresses speech and bumps tokens.
+    if (event.source !== 'extension') {
+      controller.onNonVoiceInput();
+    }
+  });
+
+  pi.on('agent_start', () => {
+    controller?.onAgentStart();
+  });
+
+  pi.on('agent_end', (event) => {
+    if (Array.isArray(event.messages)) {
+      cycleMessages.push(...event.messages);
+    }
+  });
+
+  pi.on('agent_settled', async (event, ctx) => {
+    currentCtx = ctx;
+    const accumulated = cycleMessages;
+    cycleMessages = [];
+    if (!controller) return;
+    await controller.onAgentSettled(accumulated, Boolean(event.aborted));
+  });
+
+  pi.on('session_shutdown', async () => {
+    await teardownSession();
+    currentCtx = null;
+  });
+}
