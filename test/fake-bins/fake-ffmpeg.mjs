@@ -21,6 +21,30 @@ if (mode === 'fail-pulse' && args.includes('pulse')) {
 
 if (mode === 'hang-no-frames') {
   setInterval(() => {}, 1000);
+} else if (mode === 'slow-start') {
+  let interval = null;
+  const startTimer = setTimeout(() => {
+    process.stdout.write(Buffer.alloc(1024, 0x11));
+    interval = setInterval(() => {
+      process.stdout.write(Buffer.alloc(1024, 0x11));
+    }, 25);
+  }, 150);
+  const shutdown = () => {
+    clearTimeout(startTimer);
+    if (interval) clearInterval(interval);
+    process.stdout.end(() => process.exit(0));
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+} else if (mode === 'exit-zero-after-frames' || mode === 'signal-after-frames') {
+  process.stdout.write(Buffer.alloc(1024, 0x22));
+  setTimeout(() => {
+    if (mode === 'signal-after-frames') {
+      process.kill(process.pid, 'SIGTERM');
+    } else {
+      process.stdout.end(() => process.exit(0));
+    }
+  }, 60);
 } else {
   // Emit odd-sized chunks (333 bytes each) to test FrameChunker alignment & flush.
   let seq = 0;

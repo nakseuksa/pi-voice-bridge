@@ -82,7 +82,7 @@ export function redactSecrets(text: string): string {
     .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, '[已隐藏令牌]')
     .replace(/\b(sk-(?:proj-|or-|sp-)?[A-Za-z0-9_-]{8,})\b/g, '[已隐藏密钥]')
     .replace(/\b((?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,})\b/g, '[已隐藏密钥]')
-    .replace(/\bAIza[0-9A-Za-z_-]{35}\b/g, '[已隐藏密钥]')
+    .replace(/\bAIza[0-9A-Za-z_-]{30,}\b/g, '[已隐藏密钥]')
     .replace(/\bAKIA[0-9A-Z]{16}\b/g, '[已隐藏密钥]')
     .replace(/\b(gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{20,})\b/g, '[已隐藏令牌]')
     .replace(/\b((?:xox[bapre]|xapp)-[A-Za-z0-9-]{10,})\b/g, '[已隐藏令牌]')
