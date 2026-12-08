@@ -1,10 +1,13 @@
+import { existsSync } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 export interface LoadedEnvResult {
   readonly env: Readonly<Record<string, string | undefined>>;
   readonly path: string;
+  readonly loadedPaths: readonly string[];
   readonly loaded: boolean;
   readonly loadedKeys: readonly string[];
   readonly warnings: readonly string[];
@@ -35,6 +38,19 @@ export function resolveEnvFilePath(
   return join(base, 'pi-voice-bridge', '.env');
 }
 
+export function resolvePackageEnvFilePath(): string | undefined {
+  let current = dirname(fileURLToPath(import.meta.url));
+  for (let depth = 0; depth < 6; depth += 1) {
+    if (existsSync(join(current, 'package.json'))) {
+      return join(current, '.env');
+    }
+    const parent = dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return undefined;
+}
+
 function stripInlineComment(raw: string): string {
   const hashIndex = raw.indexOf(' #');
   return hashIndex >= 0 ? raw.slice(0, hashIndex).trim() : raw.trim();
@@ -43,7 +59,7 @@ function stripInlineComment(raw: string): string {
 export function parseDotEnv(content: string): Record<string, string> {
   const result: Record<string, string> = {};
   for (const rawLine of content.split(/\r?\n/)) {
-    let line = rawLine.trim();
+    let line = rawLine.replace(/^\uFEFF/, '').trim();
     if (!line || line.startsWith('#')) continue;
     if (line.startsWith('export ')) {
       line = line.slice('export '.length).trim();
@@ -72,55 +88,77 @@ export function parseDotEnv(content: string): Record<string, string> {
 }
 
 /**
- * Loads `~/.config/pi-voice-bridge/.env` (if present) and merges it underneath `baseEnv`.
- * Shell environment variables ALWAYS take precedence over `.env`, and `process.env` is not mutated.
+ * Loads `.env` files underneath `baseEnv` without mutating `process.env`.
+ * Precedence: shell `baseEnv` > `~/.config/pi-voice-bridge/.env` > `<package-root>/.env`.
+ * When `envFilePath` is explicitly passed, only that single file (or list of files) is checked.
  */
 export async function loadMergedEnv(
   baseEnv: Readonly<Record<string, string | undefined>> = process.env,
-  envFilePath = resolveEnvFilePath(baseEnv),
+  envFilePath?: string | readonly string[],
 ): Promise<LoadedEnvResult> {
+  const primaryPath = resolveEnvFilePath(baseEnv);
+  const candidatePaths: string[] = [];
+
+  if (typeof envFilePath === 'string') {
+    candidatePaths.push(envFilePath);
+  } else if (Array.isArray(envFilePath)) {
+    candidatePaths.push(...envFilePath);
+  } else {
+    candidatePaths.push(primaryPath);
+    const pkgEnv = resolvePackageEnvFilePath();
+    if (pkgEnv && pkgEnv !== primaryPath) {
+      candidatePaths.push(pkgEnv);
+    }
+  }
+
   const warnings: string[] = [];
-  let content: string;
-  try {
-    content = await readFile(envFilePath, 'utf8');
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException | undefined)?.code;
-    if (code === 'ENOENT') {
-      return { env: baseEnv, path: envFilePath, loaded: false, loadedKeys: [], warnings };
-    }
-    warnings.push(`Failed to read ${envFilePath}: ${err instanceof Error ? err.message : String(err)}`);
-    return { env: baseEnv, path: envFilePath, loaded: false, loadedKeys: [], warnings };
-  }
-
-  if (process.platform !== 'win32') {
-    try {
-      const info = await stat(envFilePath);
-      if ((info.mode & 0o077) !== 0) {
-        warnings.push(
-          `${envFilePath} has overly open permissions (${(info.mode & 0o777).toString(8)}). Run: chmod 600 "${envFilePath}"`,
-        );
-      }
-    } catch {
-      /* ignore stat failure */
-    }
-  }
-
-  const parsed = parseDotEnv(content);
   const merged: Record<string, string | undefined> = { ...baseEnv };
   const loadedKeys: string[] = [];
+  const loadedPaths: string[] = [];
 
-  for (const [key, value] of Object.entries(parsed)) {
-    const existing = merged[key];
-    if (existing === undefined || existing.trim().length === 0) {
-      merged[key] = value;
-      loadedKeys.push(key);
+  for (const filePath of candidatePaths) {
+    let content: string;
+    try {
+      content = await readFile(filePath, 'utf8');
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code === 'ENOENT') continue;
+      warnings.push(
+        `Failed to read ${filePath}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      continue;
+    }
+
+    loadedPaths.push(filePath);
+
+    if (process.platform !== 'win32') {
+      try {
+        const info = await stat(filePath);
+        if ((info.mode & 0o077) !== 0) {
+          warnings.push(
+            `${filePath} has overly open permissions (${(info.mode & 0o777).toString(8)}). Run: chmod 600 "${filePath}"`,
+          );
+        }
+      } catch {
+        /* ignore stat failure */
+      }
+    }
+
+    const parsed = parseDotEnv(content);
+    for (const [key, value] of Object.entries(parsed)) {
+      const existing = merged[key];
+      if (existing === undefined || existing.trim().length === 0) {
+        merged[key] = value;
+        loadedKeys.push(key);
+      }
     }
   }
 
   return {
     env: merged,
-    path: envFilePath,
-    loaded: true,
+    path: loadedPaths[0] ?? candidatePaths[0] ?? primaryPath,
+    loadedPaths,
+    loaded: loadedPaths.length > 0,
     loadedKeys,
     warnings,
   };

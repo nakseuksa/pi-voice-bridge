@@ -34,8 +34,9 @@ export async function runVoiceDoctor(options?: {
   } else {
     const merged = await loadMergedEnv(process.env);
     env = merged.env;
+    const shownPaths = merged.loadedPaths.length > 0 ? merged.loadedPaths.join(', ') : merged.path;
     lines.push(
-      `Env file: ${merged.path} (${merged.loaded ? `loaded ${String(merged.loadedKeys.length)} key(s)` : 'not found'})`,
+      `Env file: ${shownPaths} (${merged.loaded ? `loaded ${String(merged.loadedKeys.length)} key(s)` : 'not found'})`,
     );
     for (const w of merged.warnings) lines.push(`  [warn] ${w}`);
   }

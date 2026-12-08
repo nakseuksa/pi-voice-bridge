@@ -51,10 +51,27 @@ EMPTY_KEY=
     }
   });
 
-  it('resolves XDG_CONFIG_HOME/.env path cleanly', () => {
+  it('resolves XDG_CONFIG_HOME/.env path cleanly and supports multi-path fallback precedence', async () => {
     assert.equal(
       resolveEnvFilePath({ XDG_CONFIG_HOME: '/tmp/xdg' }),
       '/tmp/xdg/pi-voice-bridge/.env',
     );
+
+    const dir = await mkdtemp(join(tmpdir(), 'pi-voice-env-multi-'));
+    try {
+      const first = join(dir, 'first.env');
+      const second = join(dir, 'second.env');
+      await writeFile(first, 'OPENROUTER_API_KEY=\nDASHSCOPE_API_KEY=sk-first\n', 'utf8');
+      await writeFile(second, 'OPENROUTER_API_KEY=sk-or-second\nDASHSCOPE_API_KEY=sk-second\n', 'utf8');
+      await chmod(first, 0o600);
+      await chmod(second, 0o600);
+
+      const loaded = await loadMergedEnv({}, [first, second]);
+      assert.equal(loaded.env.DASHSCOPE_API_KEY, 'sk-first');
+      assert.equal(loaded.env.OPENROUTER_API_KEY, 'sk-or-second');
+      assert.deepEqual(loaded.loadedPaths, [first, second]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });
