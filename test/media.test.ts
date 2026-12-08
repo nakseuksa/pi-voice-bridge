@@ -51,6 +51,30 @@ describe('createFfmpegMedia subprocess lifecycle', () => {
     await media.close();
   });
 
+  it('supports multiple consecutive startCapture -> stopCapture turns on the same media instance', async () => {
+    const media = createFfmpegMedia({
+      captureCommand: [process.execPath, FAKE_FFMPEG],
+      playbackCommand: [process.execPath, FAKE_FFPLAY],
+    });
+    const errors: string[] = [];
+    media.onError((msg) => errors.push(msg));
+
+    for (let turn = 1; turn <= 3; turn += 1) {
+      const turnFrames: Uint8Array[] = [];
+      const unsub = media.onCaptureFrame((f) => turnFrames.push(f));
+      await media.startCapture();
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      const tail = await media.stopCapture();
+      unsub();
+
+      assert.ok(turnFrames.length >= 1, `Turn ${String(turn)} captured zero frames`);
+      assert.ok(tail !== null && tail.byteLength > 0, `Turn ${String(turn)} returned empty tail`);
+    }
+
+    assert.deepEqual(errors, []);
+    await media.close();
+  });
+
   it('prepends 44-byte streaming WAV header when playing PCM streams', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'pi-voice-media-'));
     const dumpPath = join(dir, 'played.bin');

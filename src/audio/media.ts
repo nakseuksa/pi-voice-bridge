@@ -212,7 +212,7 @@ export function createFfmpegMedia(options: FfmpegMediaOptions = {}): AudioMedia 
   let startingCapture: CaptureSession | null = null;
   let pendingCaptureStart: Promise<void> | null = null;
   let pendingCaptureStop: Promise<Uint8Array | null> | null = null;
-  let captureStartCancelled = false;
+  let captureGeneration = 0;
   let playbackChild: ChildProcess | null = null;
   let playbackAborted = false;
   let closed = false;
@@ -352,9 +352,10 @@ export function createFfmpegMedia(options: FfmpegMediaOptions = {}): AudioMedia 
 
   function spawnCaptureOnce(
     command: readonly string[],
+    myGen: number,
   ): Promise<{ readonly session: CaptureSession; readonly firstFrameMs: number } | null> {
     return new Promise((resolve, reject) => {
-      if (closed || captureStartCancelled) {
+      if (closed || myGen !== captureGeneration) {
         resolve(null);
         return;
       }
@@ -416,10 +417,6 @@ export function createFfmpegMedia(options: FfmpegMediaOptions = {}): AudioMedia 
             settled = true;
             clearTimeout(startupTimer);
             if (startingCapture === session) startingCapture = null;
-            if (closed || captureStartCancelled || session.stopping) {
-              resolve({ session, firstFrameMs: Date.now() - startedAt });
-              return;
-            }
             resolve({ session, firstFrameMs: Date.now() - startedAt });
           }
         }
@@ -436,7 +433,7 @@ export function createFfmpegMedia(options: FfmpegMediaOptions = {}): AudioMedia 
         if (!settled) {
           settled = true;
           clearTimeout(startupTimer);
-          if (session.stopping || captureStartCancelled || closed) {
+          if (session.stopping || myGen !== captureGeneration || closed) {
             resolve(null);
             return;
           }
@@ -456,7 +453,7 @@ export function createFfmpegMedia(options: FfmpegMediaOptions = {}): AudioMedia 
         if (!settled) {
           settled = true;
           clearTimeout(startupTimer);
-          if (session.stopping || captureStartCancelled || closed) {
+          if (session.stopping || myGen !== captureGeneration || closed) {
             resolve(null);
             return;
           }
@@ -486,23 +483,23 @@ export function createFfmpegMedia(options: FfmpegMediaOptions = {}): AudioMedia 
       return;
     }
 
+    const myGen = ++captureGeneration;
     const startTask = (async () => {
       if (pendingCaptureStop) {
         await pendingCaptureStop.catch(() => null);
       }
       if (closed) throw new Error('AudioMedia is closed.');
-      if (activeCapture) return;
+      if (myGen !== captureGeneration || activeCapture) return;
 
-      captureStartCancelled = false;
       const backend = await resolveBackend();
-      if (closed || captureStartCancelled) return;
+      if (closed || myGen !== captureGeneration) return;
       const command = buildCaptureCommand(backend);
 
       let started: { readonly session: CaptureSession; readonly firstFrameMs: number } | null;
       try {
-        started = await spawnCaptureOnce(command);
+        started = await spawnCaptureOnce(command, myGen);
       } catch (err) {
-        if (closed || captureStartCancelled) return;
+        if (closed || myGen !== captureGeneration) return;
         // Linux first-capture fallback: if pulse exits non-zero within 500ms before first frame, retry ALSA and cache.
         const earlyExitMs = (err as { earlyExitMs?: number } | undefined)?.earlyExitMs;
         if (
@@ -513,28 +510,29 @@ export function createFfmpegMedia(options: FfmpegMediaOptions = {}): AudioMedia 
         ) {
           cachedBackend = 'alsa';
           const alsaCommand = buildCaptureCommand('alsa');
-          started = await spawnCaptureOnce(alsaCommand);
+          started = await spawnCaptureOnce(alsaCommand, myGen);
         } else {
           throw err;
         }
       }
 
       if (!started) return;
-      if (closed || captureStartCancelled || started.session.stopping) {
+      if (closed || myGen !== captureGeneration || started.session.stopping) {
         await stopCaptureSession(started.session);
         return;
       }
       activeCapture = started.session;
     })();
 
-    pendingCaptureStart = startTask.finally(() => {
-      if (pendingCaptureStart === startTask) pendingCaptureStart = null;
+    const wrappedStart: Promise<void> = startTask.finally(() => {
+      if (pendingCaptureStart === wrappedStart) pendingCaptureStart = null;
     });
-    await pendingCaptureStart;
+    pendingCaptureStart = wrappedStart;
+    await wrappedStart;
   }
 
   async function stopCapture(): Promise<Uint8Array | null> {
-    captureStartCancelled = true;
+    captureGeneration += 1;
 
     // If a capture child is still starting up, escalate stop signals via stopCaptureSession
     let inflightStop: Promise<Uint8Array | null> | null = null;
@@ -563,11 +561,11 @@ export function createFfmpegMedia(options: FfmpegMediaOptions = {}): AudioMedia 
       return null;
     }
 
-    const stopTask = stopCaptureSession(session);
-    pendingCaptureStop = stopTask.finally(() => {
-      if (pendingCaptureStop === stopTask) pendingCaptureStop = null;
+    const wrappedStop: Promise<Uint8Array | null> = stopCaptureSession(session).finally(() => {
+      if (pendingCaptureStop === wrappedStop) pendingCaptureStop = null;
     });
-    return pendingCaptureStop;
+    pendingCaptureStop = wrappedStop;
+    return wrappedStop;
   }
 
   function clearPlayback(): void {
@@ -805,7 +803,7 @@ export function createFfmpegMedia(options: FfmpegMediaOptions = {}): AudioMedia 
   }
 
   function killSync(): void {
-    captureStartCancelled = true;
+    captureGeneration += 1;
     for (const child of activeChildren) {
       try {
         child.kill('SIGKILL');
