@@ -1,3 +1,4 @@
+import http from 'node:http';
 import {
   ProviderError,
   classifyHttpError,
@@ -24,13 +25,122 @@ export interface LocalAsrHealth {
   readonly error?: string;
 }
 
+function isLoopbackHttpUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'http:') return false;
+    const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Direct loopback HTTP transport via `node:http`.
+ * Completely bypasses `HTTP_PROXY` and Pi's global `undici.EnvHttpProxyAgent`,
+ * ensuring `http://127.0.0.1:...` never gets hijacked by a system/CLI proxy.
+ */
+async function directLoopbackHttpFetch(
+  url: string,
+  init: {
+    readonly method: 'GET' | 'POST';
+    readonly headers?: Readonly<Record<string, string>>;
+    readonly body?: FormData;
+    readonly signal?: AbortSignal;
+  },
+): Promise<Response> {
+  const parsed = new URL(url);
+  const headers: Record<string, string> = { ...(init.headers ?? {}) };
+  let bodyBuffer: Buffer | undefined;
+
+  if (init.body) {
+    const encoded = new Response(init.body);
+    const contentType = encoded.headers.get('content-type');
+    if (contentType) headers['content-type'] = contentType;
+    bodyBuffer = Buffer.from(await encoded.arrayBuffer());
+    headers['content-length'] = String(bodyBuffer.byteLength);
+  }
+
+  return new Promise<Response>((resolve, reject) => {
+    const req = http.request(
+      {
+        protocol: parsed.protocol,
+        hostname: parsed.hostname.replace(/^\[|\]$/g, ''),
+        port: parsed.port || 80,
+        path: `${parsed.pathname}${parsed.search}`,
+        method: init.method,
+        headers,
+        ...(init.signal ? { signal: init.signal } : {}),
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => {
+          const responseHeaders = new Headers();
+          for (const [k, v] of Object.entries(res.headers)) {
+            if (Array.isArray(v)) {
+              for (const item of v) responseHeaders.append(k, item);
+            } else if (v !== undefined) {
+              responseHeaders.set(k, v);
+            }
+          }
+          resolve(
+            new Response(Buffer.concat(chunks), {
+              status: res.statusCode ?? 500,
+              statusText: res.statusMessage ?? '',
+              headers: responseHeaders,
+            }),
+          );
+        });
+        res.on('error', reject);
+      },
+    );
+
+    req.on('error', reject);
+    if (bodyBuffer) {
+      req.end(bodyBuffer);
+    } else {
+      req.end();
+    }
+  });
+}
+
+async function sendLocalRequest(
+  url: string,
+  init: {
+    readonly method: 'GET' | 'POST';
+    readonly headers?: Readonly<Record<string, string>>;
+    readonly body?: FormData;
+    readonly signal?: AbortSignal;
+  },
+  customFetch?: FetchLike,
+): Promise<Response> {
+  if (customFetch) {
+    return customFetch(url, {
+      method: init.method,
+      ...(init.headers ? { headers: { ...init.headers } } : {}),
+      ...(init.body ? { body: init.body } : {}),
+      ...(init.signal ? { signal: init.signal } : {}),
+    });
+  }
+  if (isLoopbackHttpUrl(url)) {
+    return directLoopbackHttpFetch(url, init);
+  }
+  return fetch(url, {
+    method: init.method,
+    ...(init.headers ? { headers: { ...init.headers } } : {}),
+    ...(init.body ? { body: init.body } : {}),
+    ...(init.signal ? { signal: init.signal } : {}),
+  });
+}
+
 /**
  * OpenAI-compatible local HTTP ASR provider (`POST {baseUrl}/audio/transcriptions`).
  * Works with our bundled `local-asr/server.py` (sherpa-onnx SenseVoice/Paraformer),
  * `faster-whisper-server` / `speaches`, and `whisper.cpp` `whisper-server`.
  */
 export function createLocalHttpAsrProvider(config: LocalHttpAsrConfig): AsrProvider {
-  const fetchImpl = config.fetchImpl ?? fetch;
   const baseUrl = config.baseUrl.replace(/\/+$/, '');
 
   return {
@@ -54,12 +164,11 @@ export function createLocalHttpAsrProvider(config: LocalHttpAsrConfig): AsrProvi
       const signal = combineSignals(request.signal, config.timeoutMs);
       let res: Response;
       try {
-        res = await fetchImpl(`${baseUrl}/audio/transcriptions`, {
-          method: 'POST',
-          headers,
-          body: form,
-          signal,
-        });
+        res = await sendLocalRequest(
+          `${baseUrl}/audio/transcriptions`,
+          { method: 'POST', headers, body: form, signal },
+          config.fetchImpl,
+        );
       } catch (err) {
         const isAbort = err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError');
         if (isAbort && !request.signal?.aborted) {
@@ -72,7 +181,7 @@ export function createLocalHttpAsrProvider(config: LocalHttpAsrConfig): AsrProvi
         throw new ProviderError({
           code: 'network',
           provider: 'local-http',
-          message: `Cannot reach local ASR server at ${baseUrl}. Start it with "npm run local-asr" (or local-asr/run.sh). (${err instanceof Error ? err.message : String(err)})`,
+          message: `Cannot reach local ASR server at ${baseUrl}. Start it with "npm run local-asr" (or systemctl --user start pi-local-asr). (${err instanceof Error ? err.message : String(err)})`,
         });
       }
 
@@ -110,16 +219,16 @@ export async function checkLocalAsrHealth(options: {
   readonly fetchImpl?: FetchLike;
   readonly signal?: AbortSignal;
 }): Promise<LocalAsrHealth> {
-  const fetchImpl = options.fetchImpl ?? fetch;
   const baseUrl = options.baseUrl.replace(/\/+$/, '');
   const rootUrl = baseUrl.endsWith('/v1') ? baseUrl.slice(0, -3) : baseUrl;
   const healthUrl = `${rootUrl}/health`;
 
   try {
-    const res = await fetchImpl(healthUrl, {
-      method: 'GET',
-      signal: combineSignals(options.signal, 3_000),
-    });
+    const res = await sendLocalRequest(
+      healthUrl,
+      { method: 'GET', signal: combineSignals(options.signal, 3_000) },
+      options.fetchImpl,
+    );
     if (res.ok) {
       const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
       return {
@@ -129,11 +238,11 @@ export async function checkLocalAsrHealth(options: {
         ...(typeof data.engine === 'string' ? { engine: data.engine } : {}),
       };
     }
-    // Fallback to /models for servers like faster-whisper-server that don't expose /health
-    const modelsRes = await fetchImpl(`${baseUrl}/models`, {
-      method: 'GET',
-      signal: combineSignals(options.signal, 3_000),
-    });
+    const modelsRes = await sendLocalRequest(
+      `${baseUrl}/models`,
+      { method: 'GET', signal: combineSignals(options.signal, 3_000) },
+      options.fetchImpl,
+    );
     if (modelsRes.ok) {
       return { ok: true, url: baseUrl };
     }

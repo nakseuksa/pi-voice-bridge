@@ -240,11 +240,19 @@ export class VoiceController {
 
     const durationMs = Math.round((pcm16.byteLength / 2 / CAPTURE_SAMPLE_RATE) * 1000);
     if (durationMs < this.settings.manual.minRecordingMs) {
+      this.host.notify(
+        `Recording too short (${String(durationMs)}ms < ${String(this.settings.manual.minRecordingMs)}ms); discarded.`,
+        'info',
+      );
       return;
     }
 
     const rms = computePcm16Rms(pcm16);
     if (rms < this.settings.asr.minRmsThreshold) {
+      this.host.notify(
+        `Recording too quiet (RMS=${rms.toFixed(4)} < ${String(this.settings.asr.minRmsThreshold)}); check microphone volume.`,
+        'warning',
+      );
       return;
     }
 
@@ -628,6 +636,13 @@ export class VoiceController {
         rms: job.rms,
         hallucinationFilter: this.settings.asr.hallucinationFilter,
       });
+
+      if (!checked.accepted && job.mode === 'manual') {
+        this.host.notify(
+          `No speakable transcript (${checked.reason ?? 'empty'}).`,
+          'info',
+        );
+      }
 
       this.completedAsr.set(
         job.seq,
