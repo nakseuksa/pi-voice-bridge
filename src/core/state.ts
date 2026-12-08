@@ -86,7 +86,7 @@ export function resetInactive(state: VoiceState): VoiceState {
  */
 export function beginManualRecording(state: VoiceState): VoiceState | null {
   if (state.lifecycle !== 'active' || state.mode !== 'manual') return null;
-  if (state.capture === 'starting' || state.capture === 'recording') return null;
+  if (state.capture === 'starting' || state.capture === 'recording' || state.capture === 'muted') return null;
   return {
     ...state,
     capture: 'starting',

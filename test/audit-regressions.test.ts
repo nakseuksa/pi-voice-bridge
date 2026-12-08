@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,13 +9,14 @@ import piVoiceBridgeExtension, { isEscapeInput } from '../extensions/voice.ts';
 import { CAPTURE_FRAME_BYTES } from '../src/audio/chunker.ts';
 import { createFakeMedia, createFfmpegMedia } from '../src/audio/media.ts';
 import { UtteranceSegmenter } from '../src/audio/segmenter.ts';
-import { createFakeVadEngine } from '../src/audio/vad.ts';
+import { createFakeVadEngine, createFluidVadEngine, type VadEngine } from '../src/audio/vad.ts';
 import { sanitizeEnvForSubprocess } from '../src/config/env-file.ts';
 import {
   DEFAULT_SETTINGS,
   loadSettings,
   normalizeSettings,
   readShortcutSync,
+  saveSettings,
   validateShortcut,
   type VoiceSettings,
 } from '../src/config/settings.ts';
@@ -23,17 +24,21 @@ import { VoiceController } from '../src/core/controller.ts';
 import { deriveStatusBadge } from '../src/core/state.ts';
 import { canBypassSummary, redactSecrets } from '../src/core/text.ts';
 import {
+  createDashScopeAsrProvider,
   createDashScopeSummarizerProvider,
   createDashScopeTtsProvider,
 } from '../src/providers/dashscope.ts';
+import { createLocalHttpAsrProvider } from '../src/providers/local-http.ts';
 import {
   createOpenRouterAsrProvider,
   createOpenRouterSummarizerProvider,
   createOpenRouterTtsProvider,
   fetchOpenRouterAudioCatalog,
 } from '../src/providers/openrouter.ts';
+import { buildProviders } from '../src/providers/registry.ts';
 import {
   ProviderError,
+  classifyHttpError,
   isPrivateOrLoopbackIp,
   responseToAsyncChunks,
   secureDownloadAudioStream,
@@ -42,6 +47,7 @@ import {
   type SummarizerProvider,
   type TtsProvider,
 } from '../src/providers/types.ts';
+import { runVoiceDoctor } from '../src/ui/doctor.ts';
 import { showVoiceSettingsPanel } from '../src/ui/settings-panel.ts';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -1070,5 +1076,873 @@ describe('Audit regression suite (H1-H3, M1-M9, L1-L14, E4-E5)', () => {
     assert.equal(cleanEnv.PULSE_SERVER, 'unix:/run/user/1000/pulse/native');
     assert.equal(cleanEnv.OPENROUTER_API_KEY, undefined);
     assert.equal(cleanEnv.CUSTOM_DOTENV_VAR, undefined);
+  });
+});
+
+describe('Audit 2026-12-08 regression suite (H-1..H-3, M-1..M-8, L-1..L-16)', () => {
+  it('H-1 & L-3 & L-4: startVadPipeline single-flights slow init across mute/unmute, never deafens, and throttles/circuit-breaks VAD errors', async () => {
+    const media = createFakeMedia();
+    const notifications: { message: string; level: string }[] = [];
+    const filled: string[] = [];
+    let initCalls = 0;
+    let initFinished = false;
+    let scoreCalls = 0;
+
+    const slowEngine: VadEngine = {
+      async init() {
+        initCalls += 1;
+        await new Promise((resolve) => setTimeout(resolve, 70));
+        initFinished = true;
+      },
+      async scoreFrame() {
+        if (!initFinished) throw new Error('FluidVadEngine is not initialized.');
+        scoreCalls += 1;
+        // First 3 frames speech, next 4 silence
+        return scoreCalls <= 3 ? 0.9 : 0.05;
+      },
+      reset() {},
+      async dispose() {
+        initFinished = false;
+      },
+    };
+
+    const controller = new VoiceController({
+      settings: {
+        ...DEFAULT_SETTINGS,
+        inputMode: 'vad',
+        vad: {
+          ...DEFAULT_SETTINGS.vad,
+          minSpeechMs: 64,
+          silenceDurationMs: 96,
+          prefixPaddingMs: 0,
+          echoCooldownMs: 0,
+          coalesceWindowMs: 0,
+        },
+      },
+      media,
+      asr: { id: 'dashscope', async transcribe() { return { text: 'vad still hears' }; } },
+      summarizer: { id: 'none', async summarize(r) { return r.text; } },
+      tts: { id: 'dashscope', async synthesize() { return { format: 'mp3', chunks: (async function* () {})() }; } },
+      createVadEngine: () => slowEngine,
+      host: {
+        sendVoiceMessage() {},
+        fillEditor(text) { filled.push(text); },
+        onStateChange() {},
+        notify(message, level) { notifications.push({ message, level }); },
+      },
+    });
+
+    const firstStart = controller.start('vad');
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    // Mute -> unmute while first VAD init() is still in flight
+    await controller.toggleMute();
+    const secondUnmute = controller.toggleMute();
+    await Promise.all([firstStart, secondUnmute]);
+
+    assert.equal(initCalls, 1);
+    assert.equal(controller.state.capture, 'listening');
+    assert.equal(notifications.filter((n) => n.message.includes('VAD error')).length, 0);
+
+    // Emit frames after both settle: VAD must still be alive and transcribe!
+    for (let i = 0; i < 3; i += 1) media.emitFrame(makeFrame(9000));
+    for (let i = 0; i < 4; i += 1) media.emitFrame(makeFrame(0));
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    await controller.waitForIdleForTest();
+    assert.deepEqual(filled, ['vad still hears']);
+    await controller.stop();
+
+    // L-4: Continuous VAD scoreFrame errors are rate-limited and trip circuit breaker (failCapture)
+    const errMedia = createFakeMedia();
+    const errNotes: string[] = [];
+    const brokenVad: VadEngine = {
+      async init() {},
+      async scoreFrame() { throw new Error('wasm trap'); },
+      reset() {},
+      async dispose() {},
+    };
+    const errController = new VoiceController({
+      settings: { ...DEFAULT_SETTINGS, inputMode: 'vad' },
+      media: errMedia,
+      asr: { id: 'dashscope', async transcribe() { return { text: '' }; } },
+      summarizer: { id: 'none', async summarize(r) { return r.text; } },
+      tts: { id: 'dashscope', async synthesize() { return { format: 'mp3', chunks: (async function* () {})() }; } },
+      createVadEngine: () => brokenVad,
+      host: {
+        sendVoiceMessage() {},
+        fillEditor() {},
+        onStateChange() {},
+        notify(msg) { errNotes.push(msg); },
+      },
+    });
+    await errController.start('vad');
+    for (let i = 0; i < 12; i += 1) errMedia.emitFrame(makeFrame(8000));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(errController.state.capture, 'off');
+    assert.ok(errNotes.length <= 2, `Expected throttled VAD notifications (<=2), got ${String(errNotes.length)}`);
+    assert.ok(errNotes.some((m) => m.includes('VAD stopped after repeated errors')));
+    await errController.stop();
+  });
+
+  it('H-2: startCapture following stopCapture while earlier start is pending restarts cleanly and produces live frames', async () => {
+    const media = createFfmpegMedia({
+      captureCommand: [process.execPath, FAKE_FFMPEG],
+      playbackCommand: [process.execPath, FAKE_FFPLAY],
+      env: { ...process.env, FAKE_FFMPEG_MODE: 'slow-start' },
+    });
+    const frames: Uint8Array[] = [];
+    media.onCaptureFrame((f) => frames.push(f));
+
+    const startA = media.startCapture();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    const stopP = media.stopCapture();
+    // Trigger start B immediately while A is still settling from stopCapture
+    const startB = media.startCapture();
+    await Promise.all([startA, stopP, startB]);
+
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    assert.ok(frames.length >= 1, `Expected live frames after start B resolved, got ${String(frames.length)}`);
+    await media.stopCapture();
+    await media.close();
+  });
+
+  it('H-3: VAD confirm mode & busyDelivery=editor speak replies on Enter confirmation while unrelated typing still suppresses TTS', async () => {
+    const host = makeMockPiHost();
+    const media = createFakeMedia();
+    const spoken: string[] = [];
+    let frameIdx = 0;
+    const vadEngine = createFakeVadEngine(() => {
+      const idx = frameIdx++;
+      // Utterance 1: 0..3 speech, 4..8 silence; Utterance 2: 9..12 speech, 13..17 silence; Utterance 3: 18..21 speech, 22..26 silence
+      const phase = idx % 9;
+      return phase < 4 ? 0.9 : 0.05;
+    });
+    const transcripts = ['帮我看一下 cube ctl 日志', '检查 git 状态', '随便说一句'];
+    let asrCall = 0;
+
+    piVoiceBridgeExtension(host.pi, {
+      settings: {
+        ...DEFAULT_SETTINGS,
+        inputMode: 'vad',
+        dispatchMode: { manual: 'direct', vad: 'confirm' },
+        vad: {
+          ...DEFAULT_SETTINGS.vad,
+          minSpeechMs: 64,
+          silenceDurationMs: 96,
+          prefixPaddingMs: 0,
+          echoCooldownMs: 0,
+          coalesceWindowMs: 0,
+        },
+      },
+      media,
+      createVadEngine: () => vadEngine,
+      asr: {
+        id: 'dashscope',
+        async transcribe() {
+          return { text: transcripts[asrCall++] ?? '' };
+        },
+      },
+      summarizer: { id: 'none', async summarize(r) { return r.text; } },
+      tts: {
+        id: 'dashscope',
+        async synthesize(r) {
+          spoken.push(r.text);
+          return { format: 'mp3', chunks: (async function* () { yield new Uint8Array([1, 2]); })() };
+        },
+      },
+    });
+
+    await host.commands.get('voice')!.handler('start', host.ctx);
+    const feedUtterance = async () => {
+      for (let i = 0; i < 4; i += 1) media.emitFrame(makeFrame(9000));
+      for (let i = 0; i < 5; i += 1) media.emitFrame(makeFrame(0));
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    };
+
+    // Case 1: User fixes minor ASR typo ("cube ctl" -> "kubectl") and presses Enter -> MUST speak!
+    await feedUtterance();
+    assert.equal(host.editorText, '帮我看一下 cube ctl 日志');
+    await host.emit('input', { type: 'input', text: '帮我看一下 kubectl 日志', source: 'interactive' });
+    await host.emit('agent_end', {
+      type: 'agent_end',
+      messages: [{ role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: '日志正常。' }] }],
+    });
+    await host.emit('agent_settled', { type: 'agent_settled', aborted: false });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.deepEqual(spoken, ['日志正常。']);
+
+    // Case 2: User presses Enter directly without edits -> MUST speak!
+    host.ctx.ui.setEditorText('');
+    await feedUtterance();
+    assert.equal(host.editorText, '检查 git 状态');
+    await host.emit('input', { type: 'input', text: '检查 git 状态', source: 'interactive' });
+    await host.emit('agent_end', {
+      type: 'agent_end',
+      messages: [{ role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: '工作区干净。' }] }],
+    });
+    await host.emit('agent_settled', { type: 'agent_settled', aborted: false });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.deepEqual(spoken, ['日志正常。', '工作区干净。']);
+
+    // Case 3: User deletes voice transcript and types completely unrelated text -> MUST stay silent (INV-1)!
+    host.ctx.ui.setEditorText('');
+    await feedUtterance();
+    await host.emit('input', { type: 'input', text: 'completely unrelated typed command', source: 'interactive' });
+    await host.emit('agent_end', {
+      type: 'agent_end',
+      messages: [{ role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: '不应该播报。' }] }],
+    });
+    await host.emit('agent_settled', { type: 'agent_settled', aborted: false });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.deepEqual(spoken, ['日志正常。', '工作区干净。']);
+
+    await host.emit('session_shutdown', { type: 'session_shutdown' });
+  });
+
+  it('M-1 & L-10: first shortcut in VAD starts listening (not muted), /voice talk does not mute VAD, /voice mode starts directly in target', async () => {
+    const host = makeMockPiHost();
+    const media = createFakeMedia();
+    let vadCreated = 0;
+
+    piVoiceBridgeExtension(host.pi, {
+      settings: { ...DEFAULT_SETTINGS, inputMode: 'vad' },
+      media,
+      createVadEngine: () => {
+        vadCreated += 1;
+        return createFakeVadEngine(() => 0.05);
+      },
+      asr: { id: 'dashscope', async transcribe() { return { text: '' }; } },
+      summarizer: { id: 'none', async summarize(r) { return r.text; } },
+      tts: { id: 'dashscope', async synthesize() { return { format: 'mp3', chunks: (async function* () {})() }; } },
+    });
+
+    // L-10: /voice mode manual while inactive with inputMode='vad' starts directly in manual (zero VAD load!)
+    await host.commands.get('voice')!.handler('mode manual', host.ctx);
+    assert.equal(vadCreated, 0);
+    assert.equal(media.captureActive, false);
+    await host.commands.get('voice')!.handler('stop', host.ctx);
+
+    // M-1: First shortcut press in VAD mode starts listening (NOT muted!)
+    const shortcut = host.shortcuts.get('alt+m')!;
+    await shortcut(host.ctx);
+    assert.equal(vadCreated, 1);
+    assert.equal(media.captureActive, true);
+    assert.equal(host.statuses[host.statuses.length - 1], '🎙 vad');
+
+    // L-10: /voice talk on active VAD session notifies instead of silently muting
+    host.notifications.length = 0;
+    await host.commands.get('voice')!.handler('talk', host.ctx);
+    assert.equal(media.captureActive, true);
+    assert.ok(host.notifications.some((n) => n.message.includes('VAD mode')));
+
+    // Second shortcut press mutes VAD as expected
+    await shortcut(host.ctx);
+    assert.equal(media.captureActive, false);
+    assert.equal(host.statuses[host.statuses.length - 1], '🔇 muted');
+    await host.emit('session_shutdown', { type: 'session_shutdown' });
+  });
+
+  it('M-3 & M-4: DashScope ASR puts language under parameters.asr_options.language and TTS preserves pinned download path when fetchImpl is omitted', async () => {
+    // M-3
+    const asrBodies: Record<string, unknown>[] = [];
+    const asr = createDashScopeAsrProvider({
+      id: 'dashscope',
+      apiKey: 'sk-test-key',
+      baseUrl: 'https://dashscope.aliyuncs.com',
+      asrModel: 'qwen-audio-3.0-asr-flash',
+      asrTimeoutMs: 5000,
+      summarizerModel: 'qwen-flash',
+      summarizerTimeoutMs: 5000,
+      summarizerMaxTokens: 200,
+      ttsModel: 'qwen-audio-3.0-tts-plus',
+      ttsStreaming: false,
+      ttsTimeoutMs: 5000,
+      fetchImpl: async (_url, init) => {
+        asrBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+        return new Response(
+          JSON.stringify({ output: { choices: [{ message: { content: [{ text: '你好' }] } }] } }),
+          { status: 200 },
+        );
+      },
+    });
+    await asr.transcribe({ wav: new Uint8Array(64), durationMs: 500, language: 'zh' });
+    await asr.transcribe({ wav: new Uint8Array(64), durationMs: 500, language: 'auto' });
+    assert.deepEqual(asrBodies[0]?.parameters, { asr_options: { language: 'zh' } });
+    assert.equal('parameters' in asrBodies[1]!, false);
+
+    // M-4a: DashScope TTS passes fetchImpl=undefined to downloadAudioImpl when config.fetchImpl is unset
+    const originalFetch = globalThis.fetch;
+    let passedFetchImpl: unknown = 'sentinel';
+    try {
+      globalThis.fetch = (async () =>
+        new Response(
+          JSON.stringify({ output: { audio: { url: 'https://cdn.example.com/out.mp3' } } }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )) as typeof fetch;
+
+      const tts = createDashScopeTtsProvider({
+        id: 'dashscope',
+        apiKey: 'sk-test-key',
+        baseUrl: 'https://dashscope.aliyuncs.com',
+        asrModel: 'qwen-audio-3.0-asr-flash',
+        asrTimeoutMs: 5000,
+        summarizerModel: 'qwen-flash',
+        summarizerTimeoutMs: 5000,
+        summarizerMaxTokens: 200,
+        ttsModel: 'qwen-audio-3.0-tts-plus',
+        ttsStreaming: false,
+        ttsTimeoutMs: 5000,
+        downloadAudioImpl: async (_url, opts) => {
+          passedFetchImpl = opts.fetchImpl;
+          return { format: opts.format, chunks: (async function* () { yield new Uint8Array([7]); })() };
+        },
+      });
+      await tts.synthesize({ text: 'hello', format: 'mp3' });
+      assert.equal(passedFetchImpl, undefined);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    // M-4b: secureDownloadAudioStream invokes pinnedDownloadImpl (not global fetch) when fetchImpl is omitted
+    const prevHttpsProxy = process.env.HTTPS_PROXY;
+    const prevLowerHttpsProxy = process.env.https_proxy;
+    const prevAllProxy = process.env.ALL_PROXY;
+    const prevLowerAllProxy = process.env.all_proxy;
+    delete process.env.HTTPS_PROXY;
+    delete process.env.https_proxy;
+    delete process.env.ALL_PROXY;
+    delete process.env.all_proxy;
+    let pinnedCalled = false;
+    try {
+      const stream = await secureDownloadAudioStream('https://cdn.example.com/pinned.mp3', {
+        provider: 'dashscope',
+        format: 'mp3',
+        lookupImpl: async () => [{ address: '93.184.216.34', family: 4 }],
+        pinnedDownloadImpl: async (_parsed, _host, records, opts) => {
+          pinnedCalled = true;
+          assert.equal(records[0]?.address, '93.184.216.34');
+          return { format: opts.format, chunks: (async function* () { yield new Uint8Array([42]); })() };
+        },
+      });
+      const bytes: Buffer[] = [];
+      for await (const c of stream.chunks) bytes.push(Buffer.from(c));
+      assert.equal(pinnedCalled, true);
+      assert.deepEqual([...Buffer.concat(bytes)], [42]);
+    } finally {
+      if (prevHttpsProxy !== undefined) process.env.HTTPS_PROXY = prevHttpsProxy;
+      if (prevLowerHttpsProxy !== undefined) process.env.https_proxy = prevLowerHttpsProxy;
+      if (prevAllProxy !== undefined) process.env.ALL_PROXY = prevAllProxy;
+      if (prevLowerAllProxy !== undefined) process.env.all_proxy = prevLowerAllProxy;
+    }
+  });
+
+  it('M-5: full-duplex segmenter does not count mid-probability pre-playback speech as silence', () => {
+    const seg = new UtteranceSegmenter({
+      duplex: 'full',
+      threshold: 0.5, // positive=0.5, negative=0.35
+      silenceDurationMs: 128, // 4 frames
+      prefixPaddingMs: 0,
+      minSpeechMs: 96,
+      bargeInMinSpeechMs: 256,
+      echoCooldownMs: 400,
+      maxUtteranceMs: 10_000,
+      minRmsThreshold: 0.004,
+    });
+    const loud = makeFrame(8000);
+
+    // User starts speaking before playback begins
+    for (let i = 0; i < 4; i += 1) {
+      seg.processFrame(loud, 0.9, { isPlaying: false, echoCooldownUntilMs: 0, nowMs: i * 32 });
+    }
+    assert.equal(seg.isSpeaking, true);
+
+    // Playback begins; user continues speaking at probability 0.42 (>= negative 0.35, < positive 0.5) for 10 frames (320ms > silenceDurationMs=128ms)
+    const emittedDuringPlayback: unknown[] = [];
+    for (let i = 0; i < 10; i += 1) {
+      const { events } = seg.processFrame(loud, 0.42, { isPlaying: true, echoCooldownUntilMs: 0, nowMs: 128 + i * 32 });
+      emittedDuringPlayback.push(...events);
+    }
+    assert.equal(emittedDuringPlayback.length, 0);
+    assert.equal(seg.isSpeaking, true);
+  });
+
+  it('M-6: createFluidVadEngine frees WASM instance if disposed while init() is in flight', async () => {
+    let releaseCreate: (() => void) | null = null;
+    let freedCount = 0;
+    const engine = createFluidVadEngine({
+      threshold: 0.5,
+      createVadImpl: async () => {
+        await new Promise<void>((resolve) => {
+          releaseCreate = resolve;
+        });
+        return {
+          push: () => [],
+          reset() {},
+          free() {
+            freedCount += 1;
+          },
+          lastProbability: 0,
+        };
+      },
+    });
+
+    const initP = engine.init();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await engine.dispose();
+    releaseCreate!();
+    await initP;
+
+    assert.equal(freedCount, 1);
+  });
+
+  it('M-7 & M-8: DashScope/Token Plan chatBaseUrl are isolated and doctor probes DashScope connectivity & skips capture probe when active', async () => {
+    // M-7: setting qwenTokenPlanChatBaseUrl must NOT affect dashscope summarizer, and deprecated qwenChatBaseUrl is ignored
+    const normLegacy = normalizeSettings({
+      endpoints: { qwenChatBaseUrl: 'https://legacy.example.com/v1' },
+    });
+    assert.ok(normLegacy.diagnostics.some((d) => d.includes('Deprecated endpoints.qwenChatBaseUrl')));
+
+    const urlsSeen: { url: string; auth: string }[] = [];
+    const mixedSettings: VoiceSettings = {
+      ...DEFAULT_SETTINGS,
+      asr: { ...DEFAULT_SETTINGS.asr, provider: 'dashscope' },
+      summarizer: { ...DEFAULT_SETTINGS.summarizer, provider: 'dashscope' },
+      tts: { ...DEFAULT_SETTINGS.tts, provider: 'qwen-token-plan' },
+      endpoints: {
+        ...DEFAULT_SETTINGS.endpoints,
+        qwenTokenPlanChatBaseUrl: 'https://tp-chat.example.com/v1',
+      },
+    };
+    const bundle = buildProviders({
+      settings: mixedSettings,
+      env: {
+        DASHSCOPE_API_KEY: 'sk-dash-key-123456',
+        QWEN_TOKEN_PLAN_API_KEY: 'sk-sp-tp-key-123456',
+      },
+      fetchImpl: async (url, init) => {
+        const headers = init?.headers as Record<string, string>;
+        urlsSeen.push({ url: String(url), auth: headers.Authorization ?? '' });
+        return new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }] }), { status: 200 });
+      },
+    });
+    await bundle.summarizer.summarize({ text: 'summary input' });
+    assert.equal(urlsSeen[0]?.url, 'https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions');
+    assert.equal(urlsSeen[0]?.auth, 'Bearer sk-dash-key-123456');
+
+    // M-8: doctor runs DashScope connectivity probe (fails on 401, passes on 200) and respects probeCapture=false
+    const dir = await mkdtemp(join(tmpdir(), 'pi-voice-m8-'));
+    try {
+      const settingsPath = join(dir, 'settings.json');
+      await writeFile(settingsPath, JSON.stringify({ asr: { provider: 'dashscope' } }), 'utf8');
+      const media = createFakeMedia();
+
+      const badReport = await runVoiceDoctor({
+        settingsPath,
+        media,
+        env: { DASHSCOPE_API_KEY: 'sk-invalid-key-123456' },
+        probeCapture: false,
+        fetchImpl: async () => new Response('unauthorized', { status: 401 }),
+      });
+      assert.equal(badReport.ok, false);
+      assert.ok(badReport.lines.some((l) => l.includes('skipped (active voice capture running)')));
+      assert.ok(badReport.lines.some((l) => l.includes('dashscope connectivity check failed')));
+
+      const goodReport = await runVoiceDoctor({
+        settingsPath,
+        media,
+        env: { DASHSCOPE_API_KEY: 'sk-valid-key-123456' },
+        probeCapture: false,
+        fetchImpl: async () => new Response(JSON.stringify({ data: [{ id: 'qwen-flash' }] }), { status: 200 }),
+      });
+      assert.equal(goodReport.ok, true);
+      assert.ok(goodReport.lines.some((l) => l.includes('dashscope connectivity: ok')));
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('L-1, L-2, L-5, L-6: start() waits for stopping, aborted playStream does not clobber newer speech, stale TTS stream is aborted/closed, muted manual refuses record', async () => {
+    // L-1: start() during stop() waits and ends active
+    let releaseStop: (() => void) | null = null;
+    const baseMedia = createFakeMedia();
+    const slowStopMedia = {
+      ...baseMedia,
+      async stopCapture() {
+        await new Promise<void>((resolve) => {
+          releaseStop = resolve;
+        });
+        return baseMedia.stopCapture();
+      },
+    };
+    const l1Ctrl = new VoiceController({
+      settings: DEFAULT_SETTINGS,
+      media: slowStopMedia,
+      asr: { id: 'dashscope', async transcribe() { return { text: '' }; } },
+      summarizer: { id: 'none', async summarize(r) { return r.text; } },
+      tts: { id: 'dashscope', async synthesize() { return { format: 'mp3', chunks: (async function* () {})() }; } },
+      host: { sendVoiceMessage() {}, fillEditor() {}, onStateChange() {}, notify() {} },
+    });
+    await l1Ctrl.start('manual');
+    const stopP = l1Ctrl.stop();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(l1Ctrl.state.lifecycle, 'stopping');
+    const startP = l1Ctrl.start('manual');
+    releaseStop!();
+    await Promise.all([stopP, startP]);
+    assert.equal(l1Ctrl.state.lifecycle, 'active');
+
+    // L-6: muted manual recording is refused with notification
+    const l6Notes: string[] = [];
+    const l6Media = createFakeMedia();
+    const l6Ctrl = new VoiceController({
+      settings: DEFAULT_SETTINGS,
+      media: l6Media,
+      asr: { id: 'dashscope', async transcribe() { return { text: '' }; } },
+      summarizer: { id: 'none', async summarize(r) { return r.text; } },
+      tts: { id: 'dashscope', async synthesize() { return { format: 'mp3', chunks: (async function* () {})() }; } },
+      host: { sendVoiceMessage() {}, fillEditor() {}, onStateChange() {}, notify(m) { l6Notes.push(m); } },
+    });
+    await l6Ctrl.start('manual');
+    await l6Ctrl.toggleMute();
+    assert.equal(l6Ctrl.state.capture, 'muted');
+    await l6Ctrl.toggleTalk();
+    assert.equal(l6Ctrl.state.capture, 'muted');
+    assert.equal(l6Media.captureActive, false);
+    assert.ok(l6Notes.some((m) => m.includes('muted')));
+    await l6Ctrl.stop();
+
+    // L-2: second speech pipeline aborting in-flight playStream does not get clobbered to idle
+    let playCalls = 0;
+    let releaseFirstPlay: () => void = () => {};
+    let releaseSecondSum: () => void = () => {};
+    const l2Media = {
+      ...createFakeMedia(),
+      async playStream(_stream: { readonly chunks: AsyncIterable<Uint8Array> }, signal?: AbortSignal) {
+        playCalls += 1;
+        if (playCalls > 1) return;
+        await new Promise<void>((resolve) => {
+          releaseFirstPlay = resolve;
+          signal?.addEventListener('abort', () => setTimeout(resolve, 10), { once: true });
+        });
+      },
+    };
+    let ttsCount = 0;
+    const l2Ctrl = new VoiceController({
+      settings: { ...DEFAULT_SETTINGS, summarizer: { ...DEFAULT_SETTINGS.summarizer, bypassMaxChars: 0 } },
+      media: l2Media,
+      asr: { id: 'dashscope', async transcribe() { return { text: 'go' }; } },
+      summarizer: {
+        id: 'dashscope',
+        async summarize() {
+          if (ttsCount === 0) return 'first';
+          await new Promise<void>((resolve) => {
+            releaseSecondSum = resolve;
+          });
+          return 'second';
+        },
+      },
+      tts: {
+        id: 'dashscope',
+        async synthesize() {
+          ttsCount += 1;
+          return { format: 'mp3', chunks: (async function* () { yield new Uint8Array([1]); })() };
+        },
+      },
+      host: { sendVoiceMessage() {}, fillEditor() {}, onStateChange() {}, notify() {} },
+    });
+    await l2Ctrl.toggleTalk();
+    for (let i = 0; i < 10; i += 1) l2Media.emitFrame(makeFrame(9000));
+    await l2Ctrl.toggleTalk();
+    await l2Ctrl.waitForIdleForTest();
+
+    const settle1 = l2Ctrl.onAgentSettled(
+      [{ role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'first reply' }] }],
+      false,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    assert.equal(l2Ctrl.state.speech, 'playing');
+
+    // Second settle aborts first playStream and enters summarizing; first playStream resolves 10ms later
+    const settle2 = l2Ctrl.onAgentSettled(
+      [{ role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'second reply' }] }],
+      false,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(l2Ctrl.state.speech, 'summarizing');
+    releaseSecondSum();
+    releaseFirstPlay();
+    await Promise.all([settle1, settle2]);
+    await l2Ctrl.stop();
+
+    // L-5: stale TTS response after inputGeneration change (without prior abort) aborts signal and closes chunks iterator
+    let synthSignal: AbortSignal | undefined;
+    let releaseSynth: () => void = () => {};
+    let iterReturned = false;
+    let l5FrameIdx = 0;
+    const l5Media = createFakeMedia();
+    const l5Vad = createFakeVadEngine(() => {
+      const phase = l5FrameIdx++ % 9;
+      return phase < 4 ? 0.9 : 0.05;
+    });
+    const l5Ctrl = new VoiceController({
+      settings: {
+        ...DEFAULT_SETTINGS,
+        inputMode: 'vad',
+        dispatchMode: { manual: 'direct', vad: 'direct' },
+        vad: {
+          ...DEFAULT_SETTINGS.vad,
+          duplex: 'full',
+          minSpeechMs: 64,
+          silenceDurationMs: 96,
+          prefixPaddingMs: 0,
+          echoCooldownMs: 0,
+          coalesceWindowMs: 0,
+        },
+      },
+      media: l5Media,
+      createVadEngine: () => l5Vad,
+      asr: { id: 'dashscope', async transcribe() { return { text: 'hi' }; } },
+      summarizer: { id: 'none', async summarize(r) { return r.text; } },
+      tts: {
+        id: 'dashscope',
+        async synthesize(req) {
+          synthSignal = req.signal;
+          await new Promise<void>((resolve) => {
+            releaseSynth = resolve;
+          });
+          return {
+            format: 'mp3',
+            chunks: {
+              [Symbol.asyncIterator]() {
+                return {
+                  async next() { return { done: true, value: undefined }; },
+                  async return() {
+                    iterReturned = true;
+                    return { done: true, value: undefined };
+                  },
+                };
+              },
+            },
+          };
+        },
+      },
+      host: { sendVoiceMessage() {}, fillEditor() {}, onStateChange() {}, notify() {} },
+    });
+    await l5Ctrl.start('vad');
+    const emitVadUtterance = async () => {
+      for (let i = 0; i < 4; i += 1) l5Media.emitFrame(makeFrame(9000));
+      for (let i = 0; i < 5; i += 1) l5Media.emitFrame(makeFrame(0));
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    };
+    await emitVadUtterance();
+
+    const p = l5Ctrl.onAgentSettled(
+      [{ role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: '短回复' }] }],
+      false,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(synthSignal?.aborted, false);
+    // Second VAD direct utterance dispatches noteVoiceDispatch (bumps inputGeneration WITHOUT aborting synthSignal!)
+    await emitVadUtterance();
+    assert.equal(synthSignal?.aborted, false);
+    releaseSynth();
+    await p;
+    assert.equal(synthSignal?.aborted, true);
+    assert.equal(iterReturned, true);
+    await l5Ctrl.stop();
+  });
+
+  it('L-7 & L-8: wraps body-read timeout errors as ProviderError, classifies 413/408/5xx/429 retry hint, and retries ASR 5xx once', async () => {
+    // L-7: res.text() throwing TimeoutError is wrapped in ProviderError('timeout')
+    const timeoutBodyResponse = (): Response =>
+      ({
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        async text() {
+          throw new DOMException('body timed out', 'TimeoutError');
+        },
+      }) as unknown as Response;
+
+    const dashAsr = createDashScopeAsrProvider({
+      id: 'dashscope',
+      apiKey: 'sk-test-key',
+      baseUrl: 'https://dashscope.aliyuncs.com',
+      asrModel: 'qwen-audio-3.0-asr-flash',
+      asrTimeoutMs: 5000,
+      summarizerModel: 'qwen-flash',
+      summarizerTimeoutMs: 5000,
+      summarizerMaxTokens: 200,
+      ttsModel: 'qwen-audio-3.0-tts-plus',
+      ttsStreaming: false,
+      ttsTimeoutMs: 5000,
+      fetchImpl: async () => timeoutBodyResponse(),
+    });
+    await assert.rejects(
+      () => dashAsr.transcribe({ wav: new Uint8Array(64), durationMs: 500 }),
+      (err: unknown) => err instanceof ProviderError && err.code === 'timeout',
+    );
+
+    const orAsr = createOpenRouterAsrProvider({
+      apiKey: 'sk-or-test',
+      baseUrl: 'https://openrouter.ai/api/v1',
+      asrModel: 'qwen/qwen-audio-3.1-asr-flash',
+      asrTimeoutMs: 5000,
+      summarizerModel: 'google/gemini-2.5-flash-lite',
+      summarizerTimeoutMs: 5000,
+      summarizerMaxTokens: 200,
+      disableReasoning: true,
+      dataCollection: 'deny',
+      zdr: false,
+      ttsModel: 'qwen/qwen-audio-3.1-tts-flash',
+      ttsTimeoutMs: 5000,
+      fetchImpl: async () => timeoutBodyResponse(),
+    });
+    await assert.rejects(
+      () => orAsr.transcribe({ wav: new Uint8Array(64), durationMs: 500 }),
+      (err: unknown) => err instanceof ProviderError && err.code === 'timeout',
+    );
+
+    const localAsr = createLocalHttpAsrProvider({
+      baseUrl: 'http://127.0.0.1:8787/v1',
+      model: 'sense-voice-small',
+      timeoutMs: 5000,
+      fetchImpl: async () => timeoutBodyResponse(),
+    });
+    await assert.rejects(
+      () => localAsr.transcribe({ wav: new Uint8Array(64), durationMs: 500 }),
+      (err: unknown) => err instanceof ProviderError && err.code === 'timeout',
+    );
+
+    // L-8: classifyHttpError codes & retry-after message hint
+    assert.equal(classifyHttpError('local-http', 413, 'too big').code, 'payload_too_large');
+    assert.equal(classifyHttpError('dashscope', 408, 'timeout').code, 'timeout');
+    assert.equal(classifyHttpError('dashscope', 504, 'gateway timeout').code, 'timeout');
+    assert.equal(classifyHttpError('dashscope', 502, 'bad gateway').code, 'server_error');
+    const err429 = classifyHttpError('dashscope', 429, 'quota', '12');
+    assert.equal(err429.code, 'rate_limited');
+    assert.ok(err429.message.includes('12s'));
+
+    // L-8: VoiceController retries transient ASR 502 once and succeeds
+    const retryMedia = createFakeMedia();
+    let attempts = 0;
+    const sent: string[] = [];
+    const retryCtrl = new VoiceController({
+      settings: DEFAULT_SETTINGS,
+      media: retryMedia,
+      asr: {
+        id: 'dashscope',
+        async transcribe() {
+          attempts += 1;
+          if (attempts === 1) {
+            throw classifyHttpError('dashscope', 502, 'temporary bad gateway');
+          }
+          return { text: '重试成功' };
+        },
+      },
+      summarizer: { id: 'none', async summarize(r) { return r.text; } },
+      tts: { id: 'dashscope', async synthesize() { return { format: 'mp3', chunks: (async function* () {})() }; } },
+      host: { sendVoiceMessage(t) { sent.push(t); }, fillEditor() {}, onStateChange() {}, notify() {} },
+    });
+    await retryCtrl.toggleTalk();
+    for (let i = 0; i < 10; i += 1) retryMedia.emitFrame(makeFrame(9000));
+    await retryCtrl.toggleTalk();
+    await retryCtrl.waitForIdleForTest();
+    assert.equal(attempts, 2);
+    assert.deepEqual(sent, ['重试成功']);
+    await retryCtrl.stop();
+  });
+
+  it('L-11: pi summarizer dynamically reads updated ctx.model after switching models mid-session', async () => {
+    const host = makeMockPiHost();
+    const media = createFakeMedia();
+    const usedModels: string[] = [];
+    let activeModel = { id: 'model-v1', reasoning: false };
+    (host.ctx as unknown as { model: unknown; modelRegistry: unknown }).model = activeModel;
+    (host.ctx as unknown as { modelRegistry: unknown }).modelRegistry = {
+      async complete(model: { id: string }) {
+        usedModels.push(model.id);
+        return { content: [{ type: 'text', text: `summary by ${model.id}` }] };
+      },
+    };
+
+    piVoiceBridgeExtension(host.pi, {
+      settings: {
+        ...DEFAULT_SETTINGS,
+        summarizer: { ...DEFAULT_SETTINGS.summarizer, provider: 'pi', bypassMaxChars: 0 },
+      },
+      media,
+      asr: { id: 'dashscope', async transcribe() { return { text: '总结一下' }; } },
+      tts: { id: 'dashscope', async synthesize() { return { format: 'mp3', chunks: (async function* () { yield new Uint8Array([1]); })() }; } },
+      env: { DASHSCOPE_API_KEY: 'sk-test-key-123456' },
+    });
+
+    const shortcut = host.shortcuts.get('alt+m')!;
+    await shortcut(host.ctx);
+    for (let i = 0; i < 10; i += 1) media.emitFrame(makeFrame(9000));
+    await shortcut(host.ctx);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    // Switch active model in Pi BEFORE agent_settled fires!
+    activeModel = { id: 'model-v2', reasoning: false };
+    (host.ctx as unknown as { model: unknown }).model = activeModel;
+
+    await host.emit('agent_end', {
+      type: 'agent_end',
+      messages: [{ role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: '详细回复内容超过直通阈值。' }] }],
+    });
+    await host.emit('agent_settled', { type: 'agent_settled', aborted: false });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    assert.deepEqual(usedModels, ['model-v2']);
+    await host.emit('session_shutdown', { type: 'session_shutdown' });
+  });
+
+  it('L-12 & L-14: saveSettings preserves broken/dangling symlinks and resets credentialed command arrays to null instead of shifting args', async () => {
+    // L-12: dangling symlink target does not exist yet
+    const dir = await mkdtemp(join(tmpdir(), 'pi-voice-l12-'));
+    try {
+      const targetPath = join(dir, 'dotfiles', 'nested', 'settings.json');
+      const linkPath = join(dir, 'settings.json');
+      await symlink(targetPath, linkPath);
+
+      await saveSettings({ ...DEFAULT_SETTINGS, inputMode: 'vad' }, linkPath);
+
+      const linkStat = await lstat(linkPath);
+      assert.equal(linkStat.isSymbolicLink(), true, 'Dangling symlink must be preserved, not replaced');
+      const saved = JSON.parse(await readFile(targetPath, 'utf8')) as Record<string, unknown>;
+      assert.equal(saved.inputMode, 'vad');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+
+    // L-14: command array containing embedded URL credentials is reset to null, NOT argument-shifted
+    const rawWithCreds = {
+      audio: {
+        captureCommand: ['ffmpeg', '-i', 'rtsp://user:pass@10.0.0.5/stream', '-f', 's16le', 'pipe:1'],
+      },
+    };
+    const norm = normalizeSettings(rawWithCreds);
+    assert.equal(norm.settings.audio.captureCommand, null);
+    assert.ok(norm.diagnostics.some((d) => d.includes('Reset audio.captureCommand')));
+
+    const dir2 = await mkdtemp(join(tmpdir(), 'pi-voice-l14-'));
+    try {
+      const p = join(dir2, 'settings.json');
+      await saveSettings(
+        {
+          ...DEFAULT_SETTINGS,
+          audio: {
+            ...DEFAULT_SETTINGS.audio,
+            captureCommand: ['ffmpeg', '-i', 'rtsp://user:pass@10.0.0.5/stream', '-f', 's16le', 'pipe:1'],
+          },
+        },
+        p,
+        { stripSecrets: true },
+      );
+      const reloaded = await loadSettings(p);
+      assert.equal(reloaded.settings.audio.captureCommand, null);
+    } finally {
+      await rm(dir2, { recursive: true, force: true });
+    }
   });
 });

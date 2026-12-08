@@ -112,6 +112,9 @@ export class UtteranceSegmenter {
       if (isStrongVoice) {
         this.bargeInCandidateFrames.push(Buffer.from(frame));
         this.bargeInCandidateMs += FRAME_DURATION_MS;
+        if (this.inSpeech) {
+          this.silenceMs = 0;
+        }
 
         if (this.bargeInCandidateMs >= this.config.bargeInMinSpeechMs) {
           const alreadyInSpeech = this.inSpeech;
@@ -145,7 +148,12 @@ export class UtteranceSegmenter {
         }
         this.speechFrames.push(Buffer.from(frame));
         this.totalUtteranceMs += FRAME_DURATION_MS;
-        this.silenceMs += FRAME_DURATION_MS;
+        if (probability >= this.negativeThreshold) {
+          this.speechMs += FRAME_DURATION_MS;
+          this.silenceMs = 0;
+        } else {
+          this.silenceMs += FRAME_DURATION_MS;
+        }
         if (this.totalUtteranceMs >= this.config.maxUtteranceMs) {
           const emitted = this.finishUtterance(true);
           if (emitted) events.push(emitted);

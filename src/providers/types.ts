@@ -17,6 +17,7 @@ export type ProviderErrorCode =
   | 'timeout'
   | 'protocol_unsupported'
   | 'payload_too_large'
+  | 'server_error'
   | 'network'
   | 'ssrf_blocked'
   | 'invalid_response';
@@ -183,13 +184,41 @@ export function classifyHttpError(
       message: `${provider} authentication failed (${String(status)}): ${snippet || 'check API key and endpoint'}`,
     });
   }
+  if (status === 408 || status === 504) {
+    return new ProviderError({
+      code: 'timeout',
+      provider,
+      status,
+      message: `${provider} HTTP ${String(status)} timed out: ${snippet || 'request timed out'}`,
+    });
+  }
+  if (status === 413) {
+    return new ProviderError({
+      code: 'payload_too_large',
+      provider,
+      status,
+      message: `${provider} payload too large (413): ${snippet || 'audio upload exceeds limit'}`,
+    });
+  }
   if (status === 429) {
+    const retryHint =
+      retryAfterMs !== undefined && retryAfterMs > 0
+        ? ` (retry after ~${String(Math.max(1, Math.ceil(retryAfterMs / 1000)))}s)`
+        : '';
     return new ProviderError({
       code: 'rate_limited',
       provider,
       status,
       ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
-      message: `${provider} rate limited / quota exhausted (429): ${snippet || 'please retry later'}`,
+      message: `${provider} rate limited / quota exhausted (429)${retryHint}: ${snippet || 'please retry later'}`,
+    });
+  }
+  if (status >= 500 && status < 600) {
+    return new ProviderError({
+      code: 'server_error',
+      provider,
+      status,
+      message: `${provider} server error (${String(status)}): ${snippet || 'upstream service error'}`,
     });
   }
   return new ProviderError({
@@ -615,6 +644,7 @@ export async function secureDownloadAudioStream(
     readonly signal?: AbortSignal;
     readonly fetchImpl?: FetchLike;
     readonly lookupImpl?: DnsLookupLike;
+    readonly pinnedDownloadImpl?: typeof pinnedHttpsAudioDownload;
     readonly maxBytes?: number;
     readonly timeoutMs?: number;
   },
@@ -685,7 +715,8 @@ export async function secureDownloadAudioStream(
 
   // Use IP-pinned HTTPS transport in production when no custom fetchImpl or HTTPS proxy is active
   if (!options.fetchImpl && !hasHttpsProxyEnv()) {
-    return pinnedHttpsAudioDownload(parsed, hostname, pinnedRecords, {
+    const pinnedImpl = options.pinnedDownloadImpl ?? pinnedHttpsAudioDownload;
+    return pinnedImpl(parsed, hostname, pinnedRecords, {
       provider: options.provider,
       format: options.format,
       ...(options.sampleRate !== undefined ? { sampleRate: options.sampleRate } : {}),

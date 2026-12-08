@@ -84,7 +84,7 @@ Inside Pi TUI:
 - Press **`Alt+M`** (or run `/voice talk`) to start recording; press again to stop, transcribe, and send to Pi. Manual mode notifies you if a recording is too short, too quiet (low RMS), or filtered as non-speech.
 - Press **`Esc`** while recording to cancel and discard the clip (works across legacy terminals, Kitty keyboard protocol CSI u, and xterm `modifyOtherKeys`).
 - Start typing or run `/voice stop` during playback to interrupt speech immediately.
-- Run **`/voice mode vad`** to switch to hands-free Silero VAD listening (defaults to `duplex: "half"` speaker-safe mode and `dispatchMode.vad: "confirm"` editor confirmation).
+- Run **`/voice mode vad`** to switch to hands-free Silero VAD listening (defaults to `duplex: "half"` speaker-safe mode and `dispatchMode.vad: "confirm"` editor confirmation — press Enter to send and still hear the spoken reply).
 
 ## Controls
 
@@ -148,7 +148,8 @@ Then in Pi run `/voice settings` → `Quick switch all providers` → `local-ope
 | `LOCAL_ASR_MODEL_URL` | *(GitHub Releases)* | Optional mirror URL override for the `.tar.bz2` archive |
 | `LOCAL_ASR_MODEL_SHA256` | *(unset)* | Optional SHA-256 hex digest to verify the downloaded archive |
 | `LOCAL_ASR_API_KEY` | *(unset)* | Optional Bearer token required on `/v1/audio/transcriptions` (also sent automatically by the extension when set; strongly recommended if binding non-loopback) |
-| `LOCAL_ASR_MAX_UPLOAD_BYTES` | `26214400` (25 MB) | Maximum accepted WAV upload size (returns HTTP 413 if exceeded) |
+| `LOCAL_ASR_MAX_UPLOAD_BYTES` | `26214400` (25 MB) | Maximum accepted WAV upload size (enforced before multipart spooling; returns HTTP 413 if exceeded) |
+| `LOCAL_ASR_LOG_TEXT` | *(unset / off)* | Set to `1` or `true` to include transcript previews in stdout logs (disabled by default for privacy) |
 
 > Decoding runs in a worker threadpool so `/health` remains responsive during inference. SenseVoice performs multilingual auto-detection (`zh/en/ja/ko/yue`) configured at load time; per-request `language` parameters are logged/echoed for OpenAI API compatibility.
 

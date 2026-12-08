@@ -203,6 +203,7 @@ export function createFfmpegMedia(options: FfmpegMediaOptions = {}): AudioMedia 
   interface CaptureSession {
     readonly child: ChildProcess;
     readonly chunker: FrameChunker;
+    readonly tailFrames: Uint8Array[];
     stopping: boolean;
   }
 
@@ -213,6 +214,7 @@ export function createFfmpegMedia(options: FfmpegMediaOptions = {}): AudioMedia 
   let pendingCaptureStart: Promise<void> | null = null;
   let pendingCaptureStop: Promise<Uint8Array | null> | null = null;
   let captureGeneration = 0;
+  let stopSeq = 0;
   let playbackChild: ChildProcess | null = null;
   let playbackAborted = false;
   let closed = false;
@@ -346,7 +348,14 @@ export function createFfmpegMedia(options: FfmpegMediaOptions = {}): AudioMedia 
       activeChildren.delete(child);
       if (activeCapture === session) activeCapture = null;
       if (startingCapture === session) startingCapture = null;
-      return chunker.flush();
+      const finalRemainder = chunker.flush();
+      if (finalRemainder && finalRemainder.byteLength > 0) {
+        session.tailFrames.push(finalRemainder);
+      }
+      if (session.tailFrames.length === 0) return null;
+      return session.tailFrames.length === 1
+        ? session.tailFrames[0]!
+        : Buffer.concat(session.tailFrames);
     });
   }
 
@@ -377,6 +386,7 @@ export function createFfmpegMedia(options: FfmpegMediaOptions = {}): AudioMedia 
       const session: CaptureSession = {
         child,
         chunker: new FrameChunker(CAPTURE_FRAME_BYTES),
+        tailFrames: [],
         stopping: false,
       };
       activeChildren.add(child);
@@ -420,7 +430,13 @@ export function createFfmpegMedia(options: FfmpegMediaOptions = {}): AudioMedia 
             resolve({ session, firstFrameMs: Date.now() - startedAt });
           }
         }
-        if (session.stopping && activeCapture !== session) return;
+        if (session.stopping) {
+          // Preserve buffered pipe bytes & SIGINT-flushed tail frames without emitting live capture events
+          session.chunker.push(chunk, (frame) => {
+            session.tailFrames.push(frame);
+          });
+          return;
+        }
         session.chunker.push(chunk, (frame) => {
           events.emit('capture', frame);
         });
@@ -476,63 +492,73 @@ export function createFfmpegMedia(options: FfmpegMediaOptions = {}): AudioMedia 
   }
 
   async function startCapture(): Promise<void> {
-    if (closed) throw new Error('AudioMedia is closed.');
-    if (activeCapture) return;
-    if (pendingCaptureStart) {
-      await pendingCaptureStart;
-      return;
-    }
-
-    const myGen = ++captureGeneration;
-    const startTask = (async () => {
-      if (pendingCaptureStop) {
-        await pendingCaptureStop.catch(() => null);
-      }
+    const entryStopSeq = stopSeq;
+    while (true) {
       if (closed) throw new Error('AudioMedia is closed.');
-      if (myGen !== captureGeneration || activeCapture) return;
+      if (activeCapture) return;
+      if (pendingCaptureStart) {
+        await pendingCaptureStart;
+        if (closed) throw new Error('AudioMedia is closed.');
+        if (activeCapture) return;
+        if (stopSeq !== entryStopSeq) return;
+        // Previous pending start was invalidated before our call entered; start a fresh capture.
+        continue;
+      }
 
-      const backend = await resolveBackend();
-      if (closed || myGen !== captureGeneration) return;
-      const command = buildCaptureCommand(backend);
-
-      let started: { readonly session: CaptureSession; readonly firstFrameMs: number } | null;
-      try {
-        started = await spawnCaptureOnce(command, myGen);
-      } catch (err) {
-        if (closed || myGen !== captureGeneration) return;
-        // Linux first-capture fallback: if pulse exits non-zero within 500ms before first frame, retry ALSA and cache.
-        const earlyExitMs = (err as { earlyExitMs?: number } | undefined)?.earlyExitMs;
-        if (
-          platform === 'linux' &&
-          backend === 'pulse' &&
-          earlyExitMs !== undefined &&
-          earlyExitMs <= pulseFallbackWindowMs
-        ) {
-          cachedBackend = 'alsa';
-          const alsaCommand = buildCaptureCommand('alsa');
-          started = await spawnCaptureOnce(alsaCommand, myGen);
-        } else {
-          throw err;
+      const myGen = ++captureGeneration;
+      const startTask = (async () => {
+        if (pendingCaptureStop) {
+          await pendingCaptureStop.catch(() => null);
         }
-      }
+        if (closed) throw new Error('AudioMedia is closed.');
+        if (myGen !== captureGeneration || activeCapture) return;
 
-      if (!started) return;
-      if (closed || myGen !== captureGeneration || started.session.stopping) {
-        await stopCaptureSession(started.session);
-        return;
-      }
-      activeCapture = started.session;
-    })();
+        const backend = await resolveBackend();
+        if (closed || myGen !== captureGeneration) return;
+        const command = buildCaptureCommand(backend);
 
-    const wrappedStart: Promise<void> = startTask.finally(() => {
-      if (pendingCaptureStart === wrappedStart) pendingCaptureStart = null;
-    });
-    pendingCaptureStart = wrappedStart;
-    await wrappedStart;
+        let started: { readonly session: CaptureSession; readonly firstFrameMs: number } | null;
+        try {
+          started = await spawnCaptureOnce(command, myGen);
+        } catch (err) {
+          if (closed || myGen !== captureGeneration) return;
+          // Linux first-capture fallback: if pulse exits non-zero within 500ms before first frame, retry ALSA and cache.
+          const earlyExitMs = (err as { earlyExitMs?: number } | undefined)?.earlyExitMs;
+          if (
+            platform === 'linux' &&
+            backend === 'pulse' &&
+            earlyExitMs !== undefined &&
+            earlyExitMs <= pulseFallbackWindowMs
+          ) {
+            cachedBackend = 'alsa';
+            const alsaCommand = buildCaptureCommand('alsa');
+            started = await spawnCaptureOnce(alsaCommand, myGen);
+          } else {
+            throw err;
+          }
+        }
+
+        if (!started) return;
+        if (closed || myGen !== captureGeneration || started.session.stopping) {
+          await stopCaptureSession(started.session);
+          return;
+        }
+        activeCapture = started.session;
+      })();
+
+      const wrappedStart: Promise<void> = startTask.finally(() => {
+        if (pendingCaptureStart === wrappedStart) pendingCaptureStart = null;
+      });
+      pendingCaptureStart = wrappedStart;
+      await wrappedStart;
+      if (closed) throw new Error('AudioMedia is closed.');
+      if (activeCapture || stopSeq !== entryStopSeq) return;
+    }
   }
 
   async function stopCapture(): Promise<Uint8Array | null> {
     captureGeneration += 1;
+    stopSeq += 1;
 
     // If a capture child is still starting up, escalate stop signals via stopCaptureSession
     let inflightStop: Promise<Uint8Array | null> | null = null;
@@ -804,6 +830,7 @@ export function createFfmpegMedia(options: FfmpegMediaOptions = {}): AudioMedia 
 
   function killSync(): void {
     captureGeneration += 1;
+    stopSeq += 1;
     for (const child of activeChildren) {
       try {
         child.kill('SIGKILL');
@@ -862,7 +889,15 @@ export function createFakeMedia(options?: {
     get killSyncCount() {
       return killSyncCount;
     },
-    async diagnose() {
+    async diagnose(diagOptions) {
+      if (diagOptions?.probeCapture === false) {
+        return {
+          backend: 'custom',
+          ffmpegAvailable: true,
+          ffplayAvailable: true,
+          warnings: [],
+        };
+      }
       return {
         backend: 'custom',
         ffmpegAvailable: true,

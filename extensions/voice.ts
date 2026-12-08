@@ -63,12 +63,19 @@ export function isEscapeInput(data: string): boolean {
   return false;
 }
 
-function buildPiCompleteCallback(ctx: ExtensionContext): PiCompleteFn | undefined {
-  const registry = ctx.modelRegistry;
-  const activeModel = ctx.model;
-  if (!registry || typeof registry.complete !== 'function' || !activeModel) return undefined;
+function buildPiCompleteCallback(getCtx: () => ExtensionContext): PiCompleteFn | undefined {
+  const initialCtx = getCtx();
+  if (!initialCtx.modelRegistry || typeof initialCtx.modelRegistry.complete !== 'function') {
+    return undefined;
+  }
 
   return async ({ systemPrompt, userText, maxTokens, signal }) => {
+    const liveCtx = getCtx();
+    const registry = liveCtx.modelRegistry;
+    const activeModel = liveCtx.model;
+    if (!registry || typeof registry.complete !== 'function' || !activeModel) {
+      throw new Error('No active Pi model available for voice summary.');
+    }
     const response = await registry.complete(
       activeModel,
       {
@@ -224,7 +231,10 @@ export default function piVoiceBridgeExtension(
       tts = dependencies.tts;
     } else {
       try {
-        const piComplete = settings.summarizer.provider === 'pi' ? buildPiCompleteCallback(ctx) : undefined;
+        const piComplete =
+          settings.summarizer.provider === 'pi'
+            ? buildPiCompleteCallback(() => currentCtx ?? ctx)
+            : undefined;
         if (settings.summarizer.provider === 'pi' && ctx.model?.reasoning) {
           ctx.ui.notify(
             `Active Pi model "${ctx.model.id}" is a reasoning model; voice summaries may have higher latency.`,
@@ -316,6 +326,7 @@ export default function piVoiceBridgeExtension(
           const combined = existing.trim().length > 0 ? `${existing}\n${text}` : text;
           liveCtx.ui.setEditorText(combined);
           liveCtx.ui.notify('Voice transcript placed in editor — press Enter to send.', 'info');
+          return combined;
         },
         onStateChange(state) {
           const liveCtx = currentCtx ?? ctx;
@@ -389,8 +400,11 @@ export default function piVoiceBridgeExtension(
       description: 'Pi Voice Bridge: toggle manual recording or mute VAD',
       handler: async (ctx) => {
         if (!isTuiContext(ctx)) return;
+        const wasActive = Boolean(controller && controller.state.lifecycle === 'active');
         const active = await ensureStarted(ctx);
         if (!active) return;
+        // In VAD mode, the first shortcut press starts listening instead of immediately muting (M-1).
+        if (!wasActive && active.state.mode === 'vad') return;
         await active.toggleTalk();
       },
     });
@@ -431,11 +445,19 @@ export default function piVoiceBridgeExtension(
       }
 
       if (sub === 'doctor') {
+        const liveCaptureActive = Boolean(
+          controller &&
+            controller.state.lifecycle === 'active' &&
+            (controller.state.capture === 'starting' ||
+              controller.state.capture === 'recording' ||
+              controller.state.capture === 'listening'),
+        );
         const report = await runVoiceDoctor({
           ...(dependencies.settingsPath ? { settingsPath: dependencies.settingsPath } : {}),
           ...(dependencies.env ? { env: dependencies.env } : {}),
           ...(dependencies.media ? { media: dependencies.media } : {}),
           ...(dependencies.fetchImpl ? { fetchImpl: dependencies.fetchImpl } : {}),
+          probeCapture: !liveCaptureActive,
         });
         ctx.ui.notify(report.lines.join('\n'), report.ok ? 'info' : 'warning');
         return;
@@ -469,6 +491,13 @@ export default function piVoiceBridgeExtension(
       }
 
       if (sub === 'talk') {
+        if (controller && controller.state.lifecycle === 'active' && controller.state.mode === 'vad') {
+          ctx.ui.notify(
+            'Voice session is in VAD mode; use /voice mute to mute or /voice mode manual to switch.',
+            'info',
+          );
+          return;
+        }
         const active = await ensureStarted(ctx, 'manual');
         if (active) await active.toggleTalk();
         return;
@@ -487,10 +516,24 @@ export default function piVoiceBridgeExtension(
         const rawMode = parts[1];
         const nextMode: InputMode | undefined =
           rawMode === 'manual' || rawMode === 'vad' ? rawMode : undefined;
-        const active = await ensureStarted(ctx);
-        if (!active) return;
-        await active.switchMode(nextMode);
-        ctx.ui.notify(`Voice input mode: ${active.state.mode}`, 'info');
+        if (!controller || controller.state.lifecycle !== 'active') {
+          let target: InputMode;
+          if (nextMode) {
+            target = nextMode;
+          } else {
+            const configuredMode =
+              dependencies.settings?.inputMode ??
+              activeSettings?.inputMode ??
+              (await loadSettings(dependencies.settingsPath)).settings.inputMode;
+            target = configuredMode === 'manual' ? 'vad' : 'manual';
+          }
+          const active = await ensureStarted(ctx, target);
+          if (!active) return;
+          ctx.ui.notify(`Voice input mode: ${active.state.mode}`, 'info');
+          return;
+        }
+        await controller.switchMode(nextMode);
+        ctx.ui.notify(`Voice input mode: ${controller.state.mode}`, 'info');
         return;
       }
 
@@ -506,10 +549,14 @@ export default function piVoiceBridgeExtension(
   pi.on('input', (event, ctx) => {
     currentCtx = ctx;
     if (!controller || controller.state.lifecycle !== 'active') return;
-    // INV-1 & INV-2: Any non-extension input (interactive typing or RPC) suppresses speech and bumps tokens.
-    if (event.source !== 'extension') {
-      controller.onNonVoiceInput();
+    if (event.source === 'extension') return;
+    // H-3 + INV-1/INV-2: Allow editor-confirmed voice transcripts on interactive submit;
+    // suppress speech on unrelated interactive typing or RPC input.
+    if (event.source === 'interactive' && typeof event.text === 'string') {
+      controller.onInteractiveInput(event.text);
+      return;
     }
+    controller.onNonVoiceInput();
   });
 
   pi.on('agent_start', () => {

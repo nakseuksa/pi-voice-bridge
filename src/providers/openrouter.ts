@@ -125,6 +125,7 @@ export function createOpenRouterAsrProvider(config: OpenRouterClientConfig): Asr
     form.append('file', new Blob([wavBytes], { type: 'audio/wav' }), 'utterance.wav');
 
     let res: Response;
+    let bodyText: string;
     try {
       res = await fetchImpl(`${baseUrl}/audio/transcriptions`, {
         method: 'POST',
@@ -134,11 +135,11 @@ export function createOpenRouterAsrProvider(config: OpenRouterClientConfig): Asr
         body: form,
         signal,
       });
+      bodyText = await res.text();
     } catch (err) {
       throw wrapFetchError('openrouter', err, request.signal);
     }
 
-    const bodyText = await res.text();
     return { res, bodyText };
   }
 
@@ -226,6 +227,7 @@ export function createOpenRouterSummarizerProvider(
     }
 
     let res: Response;
+    let bodyText: string;
     try {
       res = await fetchImpl(`${baseUrl}/chat/completions`, {
         method: 'POST',
@@ -236,11 +238,11 @@ export function createOpenRouterSummarizerProvider(
         body: JSON.stringify(payload),
         signal,
       });
+      bodyText = await res.text();
     } catch (err) {
       throw wrapFetchError('openrouter', err, request.signal);
     }
 
-    const bodyText = await res.text();
     return { res, bodyText };
   }
 

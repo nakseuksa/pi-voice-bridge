@@ -1,8 +1,8 @@
 import { readFileSync } from 'node:fs';
-import { lstat, mkdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readFile, readlink, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 
 export type InputMode = 'manual' | 'vad';
 export type DuplexMode = 'half' | 'full';
@@ -77,8 +77,9 @@ export interface VoiceSettings {
   readonly showStatusLine: boolean;
   readonly endpoints: {
     readonly dashscopeBaseUrl: string;
+    readonly dashscopeChatBaseUrl: string | null;
     readonly qwenTokenPlanBaseUrl: string;
-    readonly qwenChatBaseUrl: string | null;
+    readonly qwenTokenPlanChatBaseUrl: string | null;
     readonly openrouterBaseUrl: string;
     readonly localAsrBaseUrl: string;
   };
@@ -213,8 +214,9 @@ export const DEFAULT_SETTINGS: VoiceSettings = {
   showStatusLine: true,
   endpoints: {
     dashscopeBaseUrl: BUILTIN_ENDPOINTS.dashscopeBaseUrl,
+    dashscopeChatBaseUrl: null,
     qwenTokenPlanBaseUrl: BUILTIN_ENDPOINTS.qwenTokenPlanBaseUrl,
-    qwenChatBaseUrl: null,
+    qwenTokenPlanChatBaseUrl: null,
     openrouterBaseUrl: BUILTIN_ENDPOINTS.openrouterBaseUrl,
     localAsrBaseUrl: BUILTIN_ENDPOINTS.localAsrBaseUrl,
   },
@@ -386,6 +388,8 @@ export function scanSecrets(value: unknown, prefix = ''): SecretFinding[] {
   return findings;
 }
 
+const COMMAND_ARRAY_KEYS = new Set(['captureCommand', 'playbackCommand']);
+
 export function stripSecretEntries(value: unknown): unknown {
   if (Array.isArray(value)) {
     return value
@@ -397,6 +401,11 @@ export function stripSecretEntries(value: unknown): unknown {
   const cleaned: Record<string, unknown> = {};
   for (const [key, entry] of Object.entries(value)) {
     if (isForbiddenKey(key) || isSecretValue(entry)) continue;
+    // Never delete individual arguments from command arrays (which would shift CLI flags); reset whole command to null (L-14).
+    if (COMMAND_ARRAY_KEYS.has(key) && Array.isArray(entry) && entry.some((item) => isSecretValue(item))) {
+      cleaned[key] = null;
+      continue;
+    }
     cleaned[key] = isRecord(entry) || Array.isArray(entry) ? stripSecretEntries(entry) : entry;
   }
   return cleaned;
@@ -501,6 +510,30 @@ export function resolveEndpointUrl(
   return { url: fallback };
 }
 
+export function resolveOptionalEndpointUrl(
+  envValue: string | undefined,
+  settingValue: string | null | undefined,
+  label: string,
+): { readonly url: string | null; readonly diagnostic?: string } {
+  if (envValue !== undefined && envValue.trim().length > 0) {
+    const checked = validateHttpsUrl(envValue);
+    if (checked.ok) return { url: checked.url };
+    return {
+      url: null,
+      diagnostic: `Invalid ${label} environment URL (${checked.reason}); ignoring.`,
+    };
+  }
+  if (settingValue !== undefined && settingValue !== null && settingValue.trim().length > 0) {
+    const checked = validateHttpsUrl(settingValue);
+    if (checked.ok) return { url: checked.url };
+    return {
+      url: null,
+      diagnostic: `Invalid ${label} setting URL (${checked.reason}); ignoring.`,
+    };
+  }
+  return { url: null };
+}
+
 function readEnum<T extends string>(
   raw: unknown,
   allowed: ReadonlySet<string>,
@@ -591,10 +624,20 @@ export function normalizeSettings(raw: unknown): {
 } {
   const diagnostics: string[] = [];
   const secretFindings = scanSecrets(raw);
+  let resetCaptureCommandForSecret = false;
+  let resetPlaybackCommandForSecret = false;
   for (const finding of secretFindings) {
+    if (finding.path.startsWith('audio.captureCommand[')) resetCaptureCommandForSecret = true;
+    if (finding.path.startsWith('audio.playbackCommand[')) resetPlaybackCommandForSecret = true;
     diagnostics.push(
       `Ignored sensitive settings field "${finding.path}" (${finding.reason}). Move credentials to environment variables.`,
     );
+  }
+  if (resetCaptureCommandForSecret) {
+    diagnostics.push('Reset audio.captureCommand to default because an argument contained embedded credentials.');
+  }
+  if (resetPlaybackCommandForSecret) {
+    diagnostics.push('Reset audio.playbackCommand to default because an argument contained embedded credentials.');
   }
 
   const sanitized = stripSecretEntries(raw);
@@ -641,18 +684,41 @@ export function normalizeSettings(raw: unknown): {
   );
   if (localAsrUrl.diagnostic) diagnostics.push(localAsrUrl.diagnostic);
 
-  let qwenChatBaseUrl: string | null = null;
-  if (endpoints.qwenChatBaseUrl !== undefined && endpoints.qwenChatBaseUrl !== null) {
-    if (typeof endpoints.qwenChatBaseUrl === 'string' && endpoints.qwenChatBaseUrl.trim().length > 0) {
-      const checked = validateHttpsUrl(endpoints.qwenChatBaseUrl);
+  let dashscopeChatBaseUrl: string | null = null;
+  if (endpoints.dashscopeChatBaseUrl !== undefined && endpoints.dashscopeChatBaseUrl !== null) {
+    if (typeof endpoints.dashscopeChatBaseUrl === 'string' && endpoints.dashscopeChatBaseUrl.trim().length > 0) {
+      const checked = validateHttpsUrl(endpoints.dashscopeChatBaseUrl);
       if (checked.ok) {
-        qwenChatBaseUrl = checked.url;
+        dashscopeChatBaseUrl = checked.url;
       } else {
-        diagnostics.push(`Invalid endpoints.qwenChatBaseUrl (${checked.reason}); ignoring.`);
+        diagnostics.push(`Invalid endpoints.dashscopeChatBaseUrl (${checked.reason}); ignoring.`);
       }
-    } else if (typeof endpoints.qwenChatBaseUrl !== 'string') {
-      diagnostics.push('Invalid endpoints.qwenChatBaseUrl; ignoring.');
+    } else if (typeof endpoints.dashscopeChatBaseUrl !== 'string') {
+      diagnostics.push('Invalid endpoints.dashscopeChatBaseUrl; ignoring.');
     }
+  }
+
+  let qwenTokenPlanChatBaseUrl: string | null = null;
+  if (endpoints.qwenTokenPlanChatBaseUrl !== undefined && endpoints.qwenTokenPlanChatBaseUrl !== null) {
+    if (
+      typeof endpoints.qwenTokenPlanChatBaseUrl === 'string' &&
+      endpoints.qwenTokenPlanChatBaseUrl.trim().length > 0
+    ) {
+      const checked = validateHttpsUrl(endpoints.qwenTokenPlanChatBaseUrl);
+      if (checked.ok) {
+        qwenTokenPlanChatBaseUrl = checked.url;
+      } else {
+        diagnostics.push(`Invalid endpoints.qwenTokenPlanChatBaseUrl (${checked.reason}); ignoring.`);
+      }
+    } else if (typeof endpoints.qwenTokenPlanChatBaseUrl !== 'string') {
+      diagnostics.push('Invalid endpoints.qwenTokenPlanChatBaseUrl; ignoring.');
+    }
+  }
+
+  if (endpoints.qwenChatBaseUrl !== undefined && endpoints.qwenChatBaseUrl !== null) {
+    diagnostics.push(
+      'Deprecated endpoints.qwenChatBaseUrl is ignored to prevent cross-provider key leakage; configure endpoints.dashscopeChatBaseUrl or endpoints.qwenTokenPlanChatBaseUrl instead.',
+    );
   }
 
   const minRecordingMs = readBoundedNumber(
@@ -934,8 +1000,9 @@ export function normalizeSettings(raw: unknown): {
     ),
     endpoints: {
       dashscopeBaseUrl: dashUrl.url,
+      dashscopeChatBaseUrl,
       qwenTokenPlanBaseUrl: tokenPlanUrl.url,
-      qwenChatBaseUrl,
+      qwenTokenPlanChatBaseUrl,
       openrouterBaseUrl: openrouterUrl.url,
       localAsrBaseUrl: localAsrUrl.url,
     },
@@ -1005,28 +1072,28 @@ export async function loadSettings(
 }
 
 async function resolveAtomicWriteTarget(path: string): Promise<string> {
-  try {
-    const info = await lstat(path);
-    if (info.isSymbolicLink()) {
-      try {
-        return await realpath(path);
-      } catch {
-        // Broken symlink: resolve parent dir of target path
-        const parent = await realpath(dirname(path));
-        return join(parent, path.split('/').pop() ?? 'settings.json');
+  const MAX_SYMLINK_HOPS = 40;
+  let current = path;
+  for (let hop = 0; hop < MAX_SYMLINK_HOPS; hop += 1) {
+    try {
+      const info = await lstat(current);
+      if (!info.isSymbolicLink()) {
+        return await realpath(current);
       }
+      const linkTarget = await readlink(current);
+      current = resolve(dirname(current), linkTarget);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code === 'ENOENT') {
+        const targetParent = dirname(current);
+        await mkdir(targetParent, { recursive: true, mode: 0o700 });
+        const resolvedParent = await realpath(targetParent);
+        return join(resolvedParent, basename(current));
+      }
+      throw err;
     }
-    return path;
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException | undefined)?.code;
-    if (code === 'ENOENT') {
-      await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-      const resolvedParent = await realpath(dirname(path));
-      const baseName = path.split(/[/\\]/).pop() ?? 'settings.json';
-      return join(resolvedParent, baseName);
-    }
-    throw err;
   }
+  throw new Error(`Too many levels of symbolic links while resolving settings path: ${path}`);
 }
 
 export async function saveSettings(

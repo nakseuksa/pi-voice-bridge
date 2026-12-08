@@ -51,7 +51,7 @@ export interface VoiceHost {
       readonly durationMs: number;
     },
   ): void;
-  fillEditor(text: string): void;
+  fillEditor(text: string): string | void;
   onStateChange(state: VoiceState): void;
   notify(message: string, level: 'info' | 'warning' | 'error'): void;
   isBusy?(): boolean;
@@ -85,6 +85,116 @@ interface CompletedAsrEntry {
 }
 
 const MAX_ASR_CONCURRENCY = 2;
+const CONFIRM_VOICE_TTL_MS = 5 * 60_000;
+const MAX_PENDING_CONFIRM_TRANSCRIPTS = 10;
+const VAD_ERROR_NOTIFY_COOLDOWN_MS = 5_000;
+const MAX_CONSECUTIVE_VAD_ERRORS = 5;
+const ASR_5XX_RETRY_DELAY_MS = 500;
+
+interface PendingConfirmState {
+  readonly transcripts: readonly string[];
+  readonly editorText: string;
+  readonly updatedAtMs: number;
+}
+
+function normalizeConfirmText(text: string): string {
+  return text.trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+function computeTextSimilarity(a: string, b: string): number {
+  if (a === b) return 1;
+  const maxLen = Math.max(a.length, b.length);
+  if (maxLen === 0) return 1;
+  // Use Levenshtein similarity for typical utterance lengths; Dice bigrams for very long prompts
+  if (maxLen > 600) {
+    if (a.length < 2 || b.length < 2) return 0;
+    const counts = new Map<string, number>();
+    for (let i = 0; i < a.length - 1; i += 1) {
+      const bg = a.slice(i, i + 2);
+      counts.set(bg, (counts.get(bg) ?? 0) + 1);
+    }
+    let overlap = 0;
+    for (let i = 0; i < b.length - 1; i += 1) {
+      const bg = b.slice(i, i + 2);
+      const c = counts.get(bg) ?? 0;
+      if (c > 0) {
+        overlap += 1;
+        counts.set(bg, c - 1);
+      }
+    }
+    return (2 * overlap) / (a.length - 1 + (b.length - 1));
+  }
+
+  let prev = new Uint16Array(b.length + 1);
+  let curr = new Uint16Array(b.length + 1);
+  for (let j = 0; j <= b.length; j += 1) prev[j] = j;
+  for (let i = 1; i <= a.length; i += 1) {
+    curr[0] = i;
+    const ca = a.charCodeAt(i - 1);
+    for (let j = 1; j <= b.length; j += 1) {
+      const cost = ca === b.charCodeAt(j - 1) ? 0 : 1;
+      curr[j] = Math.min(prev[j]! + 1, curr[j - 1]! + 1, prev[j - 1]! + cost);
+    }
+    const tmp = prev;
+    prev = curr;
+    curr = tmp;
+  }
+  return 1 - prev[b.length]! / maxLen;
+}
+
+function matchesPendingConfirm(
+  submittedText: string,
+  pending: PendingConfirmState,
+  nowMs: number,
+): boolean {
+  if (nowMs - pending.updatedAtMs > CONFIRM_VOICE_TTL_MS) return false;
+  const submitted = normalizeConfirmText(submittedText);
+  if (submitted.length === 0) return false;
+
+  const editorNorm = normalizeConfirmText(pending.editorText);
+  if (submitted === editorNorm) return true;
+
+  for (const rawTranscript of pending.transcripts) {
+    const tNorm = normalizeConfirmText(rawTranscript);
+    if (!tNorm) continue;
+    if (submitted === tNorm) return true;
+    // User appended extra text around a non-trivial voice transcript
+    if (
+      submitted.includes(tNorm) &&
+      (tNorm.length >= 6 || tNorm.length / submitted.length >= 0.35)
+    ) {
+      return true;
+    }
+    if (computeTextSimilarity(submitted, tNorm) >= 0.5) {
+      return true;
+    }
+  }
+
+  // User trimmed part of the combined editor text or fixed minor ASR typos
+  if (
+    editorNorm.includes(submitted) &&
+    submitted.length >= 2 &&
+    submitted.length / editorNorm.length >= 0.5
+  ) {
+    return true;
+  }
+  return computeTextSimilarity(submitted, editorNorm) >= 0.5;
+}
+
+function abortableDelay(ms: number, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return Promise.resolve(false);
+  return new Promise<boolean>((resolve) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve(true);
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
 
 export class VoiceController {
   private readonly settings: VoiceSettings;
@@ -105,10 +215,14 @@ export class VoiceController {
   private manualMaxTimer: ReturnType<typeof setTimeout> | null = null;
   private manualCountdownTimer: ReturnType<typeof setInterval> | null = null;
 
-  // VAD runtime (lazy)
+  // VAD runtime (lazy, single-flight + generation guarded)
   private vadEngine: VadEngine | null = null;
+  private vadPendingEngine: VadEngine | null = null;
+  private vadEngineInitPromise: Promise<VadEngine> | null = null;
+  private vadStartSeq = 0;
   private vadQueue: SerialVadQueue | null = null;
   private segmenter: UtteranceSegmenter | null = null;
+  private consecutiveVadErrors = 0;
 
   // Ordered ASR queue (INV-5)
   private nextUtteranceSeq = 0;
@@ -125,9 +239,16 @@ export class VoiceController {
   private coalesceFirstAddedAtMs: number | null = null;
   private coalesceTimer: ReturnType<typeof setTimeout> | null = null;
 
+  // Pending editor-confirmed voice transcript tracking (H-3)
+  private pendingConfirm: PendingConfirmState | null = null;
+
   // Active speech pipeline cancellation (INV-2)
   private speechAbort: AbortController | null = null;
   private activeSpeechPromise: Promise<void> | null = null;
+
+  // Lifecycle stop serialization & idle waiters (L-1, L-16)
+  private stopPromise: Promise<void> | null = null;
+  private idleWaiters: (() => void)[] = [];
 
   constructor(deps: VoiceControllerDeps) {
     this.settings = deps.settings;
@@ -147,6 +268,9 @@ export class VoiceController {
   }
 
   async start(modeOverride?: InputMode): Promise<void> {
+    if (this.stopPromise) {
+      await this.stopPromise;
+    }
     if (this.current.lifecycle === 'active') return;
     const mode = modeOverride ?? this.settings.inputMode;
 
@@ -159,20 +283,34 @@ export class VoiceController {
   }
 
   async stop(): Promise<void> {
+    if (this.stopPromise) {
+      return this.stopPromise;
+    }
     if (this.current.lifecycle === 'inactive') return;
-    this.replace(beginStopping(this.current));
 
-    this.clearManualTimers();
-    this.clearCoalesceTimer(true);
-    this.abortSpeechInternal();
-    this.abortAllAsr();
-    this.manualFrames = [];
+    const task = (async () => {
+      this.replace(beginStopping(this.current));
 
-    await this.teardownVadPipeline();
-    await this.media.stopCapture().catch(() => null);
-    this.detachMediaListeners();
+      this.clearManualTimers();
+      this.clearCoalesceTimer(true);
+      this.pendingConfirm = null;
+      this.abortSpeechInternal();
+      this.abortAllAsr();
+      this.manualFrames = [];
 
-    this.replace(resetInactive(this.current));
+      await this.teardownVadPipeline();
+      await this.media.stopCapture().catch(() => null);
+      this.detachMediaListeners();
+
+      this.replace(resetInactive(this.current));
+      this.resolveIdleWaitersIfIdle();
+    })();
+
+    const wrapped = task.finally(() => {
+      if (this.stopPromise === wrapped) this.stopPromise = null;
+    });
+    this.stopPromise = wrapped;
+    return wrapped;
   }
 
   async toggleTalk(): Promise<void> {
@@ -196,6 +334,10 @@ export class VoiceController {
   async startManualRecording(): Promise<void> {
     if (this.current.lifecycle === 'inactive') {
       await this.start('manual');
+    }
+    if (this.current.lifecycle === 'active' && this.current.mode === 'manual' && this.current.capture === 'muted') {
+      this.safeNotify('Microphone is muted; run /voice mute to unmute.', 'info');
+      return;
     }
     const next = beginManualRecording(this.current);
     if (!next) return;
@@ -290,12 +432,17 @@ export class VoiceController {
     this.replace(next);
 
     if (!shouldResumeCapture) {
+      this.vadStartSeq += 1;
       this.clearManualTimers();
       this.clearCoalesceTimer(true);
       this.manualFrames = [];
       this.abortSpeechInternal();
-      this.vadQueue?.clear();
+      const prevQueue = this.vadQueue;
+      this.vadQueue = null;
       this.segmenter?.reset();
+      if (prevQueue) {
+        await prevQueue.discardAndClose();
+      }
       await this.media.stopCapture().catch(() => null);
       return;
     }
@@ -327,11 +474,31 @@ export class VoiceController {
   }
 
   /**
-   * Called on Pi `input` event when `event.source !== 'extension'`.
+   * Called on Pi `input` event when `event.source === 'interactive'`.
+   * Recognizes editor-confirmed voice transcripts (confirm mode / busyDelivery=editor) so replies
+   * are still spoken, while enforcing INV-1 & INV-2 for unrelated manual typing.
+   */
+  onInteractiveInput(text?: string): boolean {
+    if (this.current.lifecycle !== 'active') return false;
+    if (text !== undefined && this.pendingConfirm && matchesPendingConfirm(text, this.pendingConfirm, this.now())) {
+      this.pendingConfirm = null;
+      // INV-2: Submitting a confirmed voice turn interrupts any stale in-flight playback
+      this.abortSpeechInternal();
+      this.replace(bumpSpeechEpoch(noteVoiceDispatch(this.current, text.trim())));
+      return true;
+    }
+    this.pendingConfirm = null;
+    this.onNonVoiceInput();
+    return false;
+  }
+
+  /**
+   * Called on Pi `input` event when `event.source !== 'extension'` (non-voice typing or RPC).
    * Enforces INV-1 & INV-2.
    */
   onNonVoiceInput(): void {
     if (this.current.lifecycle !== 'active') return;
+    this.pendingConfirm = null;
     this.abortSpeechInternal();
     this.replace(noteNonVoiceInput(this.current));
   }
@@ -373,6 +540,7 @@ export class VoiceController {
       await task;
     } finally {
       if (this.activeSpeechPromise === task) this.activeSpeechPromise = null;
+      this.resolveIdleWaitersIfIdle();
     }
   }
 
@@ -381,9 +549,21 @@ export class VoiceController {
       if (this.activeSpeechPromise) {
         await this.activeSpeechPromise.catch(() => {});
       } else {
-        await new Promise((resolve) => setTimeout(resolve, 5));
+        await new Promise<void>((resolve) => {
+          this.idleWaiters.push(resolve);
+        });
       }
     }
+  }
+
+  private resolveIdleWaitersIfIdle(): void {
+    if (this.activeAsrCount > 0 || this.pendingAsrQueue.length > 0 || this.activeSpeechPromise) {
+      return;
+    }
+    if (this.idleWaiters.length === 0) return;
+    const waiters = this.idleWaiters;
+    this.idleWaiters = [];
+    for (const resolve of waiters) resolve();
   }
 
   private async runSpeechPipeline(
@@ -450,13 +630,29 @@ export class VoiceController {
       });
 
       if (controller.signal.aborted || !canSpeakForSnapshot(this.current, genSnapshot, epochSnapshot)) {
+        if (!controller.signal.aborted) {
+          controller.abort();
+        }
+        try {
+          const iter = audioStream.chunks[Symbol.asyncIterator]();
+          if (typeof iter.return === 'function') {
+            void iter.return().catch(() => {});
+          }
+        } catch {
+          /* ignore */
+        }
         return;
       }
 
       this.replace(setSpeechState(this.current, 'playing', spokenText));
       await this.media.playStream(audioStream, controller.signal);
 
-      if (this.current.speechEpoch === epochSnapshot && this.current.lifecycle === 'active') {
+      if (
+        !controller.signal.aborted &&
+        this.speechAbort === controller &&
+        this.current.speechEpoch === epochSnapshot &&
+        this.current.lifecycle === 'active'
+      ) {
         const cooldownUntil = this.now() + this.settings.vad.echoCooldownMs;
         this.replace(setEchoCooldown(setSpeechState(this.current, 'idle'), cooldownUntil));
       }
@@ -486,21 +682,71 @@ export class VoiceController {
   }
 
   private async startVadPipeline(): Promise<void> {
+    const seq = ++this.vadStartSeq;
+    let localQueue: SerialVadQueue | null = null;
+    let localSegmenter: UtteranceSegmenter | null = null;
+
     try {
-      if (!this.vadEngine) {
-        this.vadEngine = this.createVadEngineFn(this.settings.vad.threshold);
-        await this.vadEngine.init();
+      // Close any previous queue before re-creating the VAD pipeline (L-3)
+      const prevQueue = this.vadQueue;
+      this.vadQueue = null;
+      this.segmenter?.reset();
+      this.segmenter = null;
+      if (prevQueue) {
+        await prevQueue.discardAndClose();
+        if (seq !== this.vadStartSeq) return;
       }
+
+      if (!this.vadEngine) {
+        if (!this.vadEngineInitPromise) {
+          const created = this.createVadEngineFn(this.settings.vad.threshold);
+          this.vadPendingEngine = created;
+          const p = created.init().then(
+            async () => {
+              const stillPending = this.vadPendingEngine === created;
+              if (stillPending) this.vadPendingEngine = null;
+              if (
+                stillPending &&
+                this.current.lifecycle === 'active' &&
+                this.current.mode === 'vad' &&
+                !this.vadEngine
+              ) {
+                this.vadEngine = created;
+              } else if (this.vadEngine !== created) {
+                await created.dispose().catch(() => {});
+              }
+              return created;
+            },
+            async (err) => {
+              if (this.vadPendingEngine === created) this.vadPendingEngine = null;
+              await created.dispose().catch(() => {});
+              throw err;
+            },
+          );
+          const wrapped = p.finally(() => {
+            if (this.vadEngineInitPromise === wrapped) {
+              this.vadEngineInitPromise = null;
+            }
+          });
+          this.vadEngineInitPromise = wrapped;
+        }
+        await this.vadEngineInitPromise;
+        if (seq !== this.vadStartSeq) return;
+      }
+
       if (
+        !this.vadEngine ||
         this.current.lifecycle !== 'active' ||
         this.current.mode !== 'vad' ||
         this.current.capture !== 'starting'
       ) {
-        await this.teardownVadPipeline();
+        if (this.current.lifecycle !== 'active' || this.current.mode !== 'vad') {
+          await this.teardownVadPipeline();
+        }
         return;
       }
 
-      this.segmenter = new UtteranceSegmenter({
+      localSegmenter = new UtteranceSegmenter({
         duplex: this.settings.vad.duplex,
         threshold: this.settings.vad.threshold,
         silenceDurationMs: this.settings.vad.silenceDurationMs,
@@ -511,9 +757,12 @@ export class VoiceController {
         maxUtteranceMs: this.settings.vad.maxUtteranceMs,
         minRmsThreshold: this.settings.asr.minRmsThreshold,
       });
+      this.segmenter = localSegmenter;
+      this.consecutiveVadErrors = 0;
 
       let overloadWarned = false;
-      this.vadQueue = new SerialVadQueue({
+      let lastErrorNotifiedAtMs = -Infinity;
+      localQueue = new SerialVadQueue({
         onFrame: async (frame) => {
           await this.handleVadFrame(frame);
         },
@@ -524,33 +773,82 @@ export class VoiceController {
           }
         },
         onError: (err) => {
+          if (seq !== this.vadStartSeq || this.vadQueue !== localQueue) return;
+          this.consecutiveVadErrors += 1;
           const msg = sanitizeErrorMessage(err instanceof Error ? err.message : String(err));
-          this.replace(setLastError(this.current, 'vad error'));
-          this.safeNotify(`VAD error: ${msg}`, 'warning');
+          const nowMs = this.now();
+          if (this.consecutiveVadErrors >= MAX_CONSECUTIVE_VAD_ERRORS) {
+            this.vadStartSeq += 1;
+            this.replace(failCapture(this.current, 'vad error'));
+            this.safeNotify(`VAD stopped after repeated errors: ${msg}. Use /voice mute to retry.`, 'error');
+            void this.media.stopCapture().catch(() => null);
+            void this.teardownVadPipeline();
+            return;
+          }
+          if (nowMs - lastErrorNotifiedAtMs >= VAD_ERROR_NOTIFY_COOLDOWN_MS) {
+            lastErrorNotifiedAtMs = nowMs;
+            this.replace(setLastError(this.current, 'vad error'));
+            this.safeNotify(`VAD error: ${msg}`, 'warning');
+          }
         },
       });
+      this.vadQueue = localQueue;
 
       await this.media.startCapture();
+      if (seq !== this.vadStartSeq) {
+        // Stop orphaned late-resolving capture unless a newer VAD start/listening state owns capture now.
+        const stillWantsVadCapture =
+          this.current.lifecycle === 'active' &&
+          this.current.mode === 'vad' &&
+          (this.current.capture === 'starting' || this.current.capture === 'listening');
+        if (!stillWantsVadCapture) {
+          await this.media.stopCapture().catch(() => null);
+        }
+        if (this.vadQueue === localQueue) {
+          this.vadQueue = null;
+          await localQueue.discardAndClose();
+        }
+        return;
+      }
       if (
         this.current.lifecycle !== 'active' ||
         this.current.mode !== 'vad' ||
         this.current.capture !== 'starting'
       ) {
         await this.media.stopCapture().catch(() => null);
-        await this.teardownVadPipeline();
+        if (this.vadQueue === localQueue) {
+          this.vadQueue = null;
+          await localQueue.discardAndClose();
+        }
+        if (this.segmenter === localSegmenter) {
+          localSegmenter.reset();
+          this.segmenter = null;
+        }
+        if (this.current.lifecycle !== 'active' || this.current.mode !== 'vad') {
+          await this.teardownVadPipeline();
+        }
         return;
       }
       this.replace(markCaptureReady(this.current, this.now()));
     } catch (err) {
+      if (seq !== this.vadStartSeq) return;
       const msg = sanitizeErrorMessage(err instanceof Error ? err.message : String(err));
       this.replace(failCapture(this.current, msg));
       this.safeNotify(`Failed to start VAD listening: ${msg}`, 'error');
       await this.media.stopCapture().catch(() => null);
-      await this.teardownVadPipeline();
+      if (this.vadQueue === localQueue && localQueue) {
+        this.vadQueue = null;
+        await localQueue.discardAndClose();
+      }
+      if (this.segmenter === localSegmenter && localSegmenter) {
+        localSegmenter.reset();
+        this.segmenter = null;
+      }
     }
   }
 
   private async teardownVadPipeline(): Promise<void> {
+    this.vadStartSeq += 1;
     const queue = this.vadQueue;
     this.vadQueue = null;
     if (queue) {
@@ -558,8 +856,14 @@ export class VoiceController {
     }
     this.segmenter?.reset();
     this.segmenter = null;
+    const pendingEngine = this.vadPendingEngine;
+    this.vadPendingEngine = null;
+    this.vadEngineInitPromise = null;
     const engine = this.vadEngine;
     this.vadEngine = null;
+    if (pendingEngine && pendingEngine !== engine) {
+      await pendingEngine.dispose().catch(() => {});
+    }
     if (engine) {
       await engine.dispose().catch(() => {});
     }
@@ -595,6 +899,7 @@ export class VoiceController {
     }
 
     const probability = await this.vadEngine.scoreFrame(frame);
+    this.consecutiveVadErrors = 0;
     if (
       !this.vadEngine ||
       !this.segmenter ||
@@ -658,12 +963,35 @@ export class VoiceController {
 
     try {
       const wav = encodeWav(job.pcm16, CAPTURE_SAMPLE_RATE, 1);
-      const result = await this.asr.transcribe({
+      const asrReq = {
         wav,
         durationMs: job.durationMs,
         language: this.settings.asr.language,
         signal: abort.signal,
-      });
+      };
+      let result: Awaited<ReturnType<AsrProvider['transcribe']>>;
+      try {
+        result = await this.asr.transcribe(asrReq);
+      } catch (firstErr) {
+        const retryable5xx =
+          firstErr instanceof ProviderError &&
+          firstErr.status !== undefined &&
+          firstErr.status >= 500 &&
+          firstErr.status < 600;
+        if (
+          !retryable5xx ||
+          abort.signal.aborted ||
+          job.generation !== this.asrGeneration ||
+          this.current.lifecycle !== 'active'
+        ) {
+          throw firstErr;
+        }
+        const waited = await abortableDelay(ASR_5XX_RETRY_DELAY_MS, abort.signal);
+        if (!waited || job.generation !== this.asrGeneration || this.current.lifecycle !== 'active') {
+          throw firstErr;
+        }
+        result = await this.asr.transcribe(asrReq);
+      }
 
       if (job.generation !== this.asrGeneration) {
         return;
@@ -721,6 +1049,7 @@ export class VoiceController {
         }
       }
       this.pumpAsrQueue();
+      this.resolveIdleWaitersIfIdle();
     }
   }
 
@@ -833,15 +1162,26 @@ export class VoiceController {
     const busyEditor = hostBusy && this.settings.busyDelivery === 'editor';
 
     if (modeDispatch === 'confirm' || busyEditor) {
+      let editorText = this.pendingConfirm ? `${this.pendingConfirm.editorText}\n${text}` : text;
       try {
-        this.host.fillEditor(text);
+        const returned = this.host.fillEditor(text);
+        if (typeof returned === 'string' && returned.trim().length > 0) {
+          editorText = returned;
+        }
       } catch {
         /* isolate host errors */
       }
+      const prevTranscripts = this.pendingConfirm?.transcripts ?? [];
+      this.pendingConfirm = {
+        transcripts: [...prevTranscripts, text].slice(-MAX_PENDING_CONFIRM_TRANSCRIPTS),
+        editorText,
+        updatedAtMs: this.now(),
+      };
       return;
     }
 
     // INV-1: Bind inputGeneration only on actual voice dispatch to Pi
+    this.pendingConfirm = null;
     this.replace(noteVoiceDispatch(this.current, text));
     try {
       this.host.sendVoiceMessage(text, {
@@ -872,6 +1212,15 @@ export class VoiceController {
       if (this.current.lifecycle !== 'active') return;
       this.clearManualTimers();
       this.manualFrames = [];
+      if (this.current.mode === 'vad') {
+        this.vadStartSeq += 1;
+        const prevQueue = this.vadQueue;
+        this.vadQueue = null;
+        this.segmenter?.reset();
+        if (prevQueue) {
+          void prevQueue.discardAndClose();
+        }
+      }
       if (
         this.current.capture === 'starting' ||
         this.current.capture === 'recording' ||

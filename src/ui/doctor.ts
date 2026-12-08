@@ -5,9 +5,11 @@ import {
   loadSettings,
   resolveEndpointUrl,
   resolveLocalEndpointUrl,
+  resolveOptionalEndpointUrl,
   type AudioProviderId,
   type VoiceSettings,
 } from '../config/settings.ts';
+import { probeDashScopeConnectivity, type DashScopeProviderId } from '../providers/dashscope.ts';
 import { checkLocalAsrHealth } from '../providers/local-http.ts';
 import { fetchOpenRouterAudioCatalog } from '../providers/openrouter.ts';
 import { buildProviders } from '../providers/registry.ts';
@@ -71,6 +73,8 @@ export async function runVoiceDoctor(options?: {
         `Capture probe (350ms): ${diag.captureProbeOk ? `ok (${String(diag.captureProbeBytes ?? 0)} bytes)` : 'FAILED'}`,
       );
       if (!diag.captureProbeOk) ok = false;
+    } else if (options?.probeCapture === false) {
+      lines.push('Capture probe (350ms): skipped (active voice capture running)');
     }
     for (const w of diag.warnings) lines.push(`  [warn] ${w}`);
   } finally {
@@ -121,6 +125,52 @@ export async function runVoiceDoctor(options?: {
       lines.push(
         `  [error] Local ASR unreachable at ${health.url} (${health.error ?? 'down'}). Start with: npm run local-asr`,
       );
+    }
+  }
+
+  // 2c. DashScope / Qwen Token Plan live connectivity probe when active
+  const activeDashProviders = new Set<DashScopeProviderId>();
+  for (const id of [settings.asr.provider, settings.summarizer.provider, settings.tts.provider]) {
+    if (id === 'dashscope' || id === 'qwen-token-plan') {
+      activeDashProviders.add(id);
+    }
+  }
+  for (const dashId of activeDashProviders) {
+    const keyName = dashId === 'dashscope' ? 'DASHSCOPE_API_KEY' : 'QWEN_TOKEN_PLAN_API_KEY';
+    const apiKey = env[keyName]?.trim();
+    if (!apiKey) continue;
+    const baseResolved = resolveEndpointUrl(
+      dashId === 'dashscope' ? env.DASHSCOPE_BASE_URL : env.QWEN_TOKEN_PLAN_BASE_URL,
+      dashId === 'dashscope'
+        ? settings.endpoints.dashscopeBaseUrl
+        : settings.endpoints.qwenTokenPlanBaseUrl,
+      dashId === 'dashscope'
+        ? BUILTIN_ENDPOINTS.dashscopeBaseUrl
+        : BUILTIN_ENDPOINTS.qwenTokenPlanBaseUrl,
+      `${dashId} baseUrl`,
+    );
+    const chatResolved = resolveOptionalEndpointUrl(
+      dashId === 'dashscope' ? env.DASHSCOPE_CHAT_BASE_URL : env.QWEN_TOKEN_PLAN_CHAT_BASE_URL,
+      dashId === 'dashscope'
+        ? settings.endpoints.dashscopeChatBaseUrl
+        : settings.endpoints.qwenTokenPlanChatBaseUrl,
+      `${dashId} chatBaseUrl`,
+    );
+    const probe = await probeDashScopeConnectivity({
+      id: dashId,
+      apiKey,
+      baseUrl: baseResolved.url,
+      chatBaseUrl: chatResolved.url,
+      ...(options?.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+    });
+    if (probe.ok) {
+      lines.push(
+        `${dashId} connectivity: ok (${probe.url}${probe.modelCount !== undefined ? `, ${String(probe.modelCount)} models` : ''})`,
+      );
+      if (probe.note) lines.push(`  [note] ${probe.note}`);
+    } else {
+      ok = false;
+      lines.push(`  [error] ${dashId} connectivity check failed: ${probe.error ?? 'unreachable'}`);
     }
   }
 

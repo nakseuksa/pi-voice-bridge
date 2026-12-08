@@ -40,6 +40,74 @@ export interface DashScopeClientConfig {
   readonly ttsTimeoutMs: number;
   readonly fetchImpl?: FetchLike;
   readonly lookupImpl?: DnsLookupLike;
+  readonly downloadAudioImpl?: typeof secureDownloadAudioStream;
+}
+
+export interface DashScopeConnectivityProbe {
+  readonly ok: boolean;
+  readonly provider: DashScopeProviderId;
+  readonly url: string;
+  readonly modelCount?: number;
+  readonly note?: string;
+  readonly error?: string;
+}
+
+export async function probeDashScopeConnectivity(options: {
+  readonly id: DashScopeProviderId;
+  readonly apiKey: string;
+  readonly baseUrl: string;
+  readonly chatBaseUrl?: string | null;
+  readonly fetchImpl?: FetchLike;
+  readonly signal?: AbortSignal;
+}): Promise<DashScopeConnectivityProbe> {
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const { chatBaseUrl } = normalizeDashScopeBaseUrls(options.baseUrl, options.chatBaseUrl);
+  const url = `${chatBaseUrl}/models`;
+  const signal = combineSignals(options.signal, 10_000);
+
+  let res: Response;
+  let bodyText: string;
+  try {
+    res = await fetchImpl(url, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${options.apiKey}` },
+      signal,
+    });
+    bodyText = await res.text();
+  } catch (err) {
+    const wrapped = wrapFetchError(options.id, err, options.signal);
+    return { ok: false, provider: options.id, url, error: wrapped.message };
+  }
+
+  if (res.ok) {
+    let modelCount: number | undefined;
+    try {
+      const parsed = JSON.parse(bodyText) as { data?: unknown };
+      if (Array.isArray(parsed?.data)) {
+        modelCount = parsed.data.length;
+      }
+    } catch {
+      /* ignore non-JSON body on 2xx */
+    }
+    return {
+      ok: true,
+      provider: options.id,
+      url,
+      ...(modelCount !== undefined ? { modelCount } : {}),
+    };
+  }
+
+  if (res.status === 404 || res.status === 405) {
+    return {
+      ok: true,
+      provider: options.id,
+      url,
+      note: `Endpoint reachable, but ${url} returned HTTP ${String(res.status)} (models listing not exposed).`,
+    };
+  }
+
+  const classified = classifyHttpError(options.id, res.status, bodyText, res.headers.get('retry-after'));
+  return { ok: false, provider: options.id, url, error: classified.message };
 }
 
 export function normalizeDashScopeBaseUrls(
@@ -197,8 +265,9 @@ async function* parseDashScopeSseAudioChunks(
   format: AudioFormat,
   signal: AbortSignal | undefined,
   idleTimeoutMs: number,
-  fetchImpl: FetchLike,
+  customFetchImpl: FetchLike | undefined,
   lookupImpl: DnsLookupLike | undefined,
+  downloadAudioImpl: typeof secureDownloadAudioStream,
 ): AsyncIterable<Uint8Array> {
   if (!response.body) {
     throw new ProviderError({
@@ -308,11 +377,11 @@ async function* parseDashScopeSseAudioChunks(
   if (signal?.aborted) return;
 
   if (!yieldedAny && fallbackUrl) {
-    const downloaded = await secureDownloadAudioStream(fallbackUrl, {
+    const downloaded = await downloadAudioImpl(fallbackUrl, {
       provider,
       format,
       ...(signal ? { signal } : {}),
-      fetchImpl,
+      ...(customFetchImpl ? { fetchImpl: customFetchImpl } : {}),
       ...(lookupImpl ? { lookupImpl } : {}),
     });
     for await (const chunk of downloaded.chunks) {
@@ -340,7 +409,7 @@ export function createDashScopeAsrProvider(config: DashScopeClientConfig): AsrPr
       const dataUrl = `data:audio/wav;base64,${Buffer.from(request.wav).toString('base64')}`;
       const parameters: Record<string, unknown> = {};
       if (request.language && request.language !== 'auto') {
-        parameters.language = request.language;
+        parameters.asr_options = { language: request.language };
       }
 
       const bodyObj: Record<string, unknown> = {
@@ -364,6 +433,7 @@ export function createDashScopeAsrProvider(config: DashScopeClientConfig): AsrPr
 
       const signal = combineSignals(request.signal, config.asrTimeoutMs);
       let res: Response;
+      let text: string;
       try {
         res = await fetchImpl(
           `${rootUrl}/api/v1/services/aigc/multimodal-generation/generation`,
@@ -377,11 +447,11 @@ export function createDashScopeAsrProvider(config: DashScopeClientConfig): AsrPr
             signal,
           },
         );
+        text = await res.text();
       } catch (err) {
         throw wrapFetchError(config.id, err, request.signal);
       }
 
-      const text = await res.text();
       if (!res.ok) {
         if (text.includes('ASR_RESPONSE_HAVE_NO_WORDS')) {
           return { text: '', durationMs: request.durationMs };
@@ -435,6 +505,7 @@ export function createDashScopeSummarizerProvider(config: DashScopeClientConfig)
 
       const signal = combineSignals(request.signal, config.summarizerTimeoutMs);
       let res: Response;
+      let bodyText: string;
       try {
         res = await fetchImpl(`${chatBaseUrl}/chat/completions`, {
           method: 'POST',
@@ -445,11 +516,11 @@ export function createDashScopeSummarizerProvider(config: DashScopeClientConfig)
           body: JSON.stringify(summaryBody),
           signal,
         });
+        bodyText = await res.text();
       } catch (err) {
         throw wrapFetchError(config.id, err, request.signal);
       }
 
-      const bodyText = await res.text();
       if (!res.ok) {
         throw classifyHttpError(config.id, res.status, bodyText, res.headers.get('retry-after'));
       }
@@ -473,7 +544,9 @@ export function createDashScopeSummarizerProvider(config: DashScopeClientConfig)
 }
 
 export function createDashScopeTtsProvider(config: DashScopeClientConfig): TtsProvider {
-  const fetchImpl = config.fetchImpl ?? fetch;
+  const customFetchImpl = config.fetchImpl;
+  const fetchImpl = customFetchImpl ?? fetch;
+  const downloadAudioImpl = config.downloadAudioImpl ?? secureDownloadAudioStream;
   const { rootUrl } = normalizeDashScopeBaseUrls(config.baseUrl, config.chatBaseUrl);
 
   return {
@@ -551,14 +624,20 @@ export function createDashScopeTtsProvider(config: DashScopeClientConfig): TtsPr
             request.format,
             request.signal,
             config.ttsTimeoutMs,
-            fetchImpl,
+            customFetchImpl,
             config.lookupImpl,
+            downloadAudioImpl,
           ),
         };
       }
 
       // Case 3: JSON with inline base64 audio or signed URL
-      const bodyText = await res.text();
+      let bodyText: string;
+      try {
+        bodyText = await res.text();
+      } catch (err) {
+        throw wrapFetchError(config.id, err, request.signal);
+      }
       let parsed: unknown;
       try {
         parsed = JSON.parse(bodyText);
@@ -584,12 +663,12 @@ export function createDashScopeTtsProvider(config: DashScopeClientConfig): TtsPr
 
       const audioUrl = extractDashScopeAudioUrl(parsed);
       if (audioUrl) {
-        return secureDownloadAudioStream(audioUrl, {
+        return downloadAudioImpl(audioUrl, {
           provider: config.id,
           format: request.format,
           ...(request.format === 'pcm' ? { sampleRate: 24_000 } : {}),
           ...(request.signal ? { signal: request.signal } : {}),
-          fetchImpl,
+          ...(customFetchImpl ? { fetchImpl: customFetchImpl } : {}),
           ...(config.lookupImpl ? { lookupImpl: config.lookupImpl } : {}),
         });
       }

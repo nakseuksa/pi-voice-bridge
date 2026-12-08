@@ -163,12 +163,14 @@ export function createLocalHttpAsrProvider(config: LocalHttpAsrConfig): AsrProvi
 
       const signal = combineSignals(request.signal, config.timeoutMs);
       let res: Response;
+      let bodyText: string;
       try {
         res = await sendLocalRequest(
           `${baseUrl}/audio/transcriptions`,
           { method: 'POST', headers, body: form, signal },
           config.fetchImpl,
         );
+        bodyText = await res.text();
       } catch (err) {
         const isAbort = err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError');
         if (isAbort && !request.signal?.aborted) {
@@ -185,7 +187,6 @@ export function createLocalHttpAsrProvider(config: LocalHttpAsrConfig): AsrProvi
         });
       }
 
-      const bodyText = await res.text();
       if (!res.ok) {
         throw classifyHttpError('local-http', res.status, bodyText, res.headers.get('retry-after'));
       }

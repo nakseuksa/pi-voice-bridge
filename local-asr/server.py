@@ -27,6 +27,7 @@ Environment variables:
   LOCAL_ASR_MODEL_SHA256     optional SHA-256 hex digest to verify downloaded archive
   LOCAL_ASR_API_KEY          optional Bearer token required on /v1/audio/transcriptions
   LOCAL_ASR_MAX_UPLOAD_BYTES max WAV upload size in bytes (default: 26214400 = 25 MB)
+  LOCAL_ASR_LOG_TEXT         set to 1/true to log transcript text previews (default: off)
 
 Note: SenseVoice runs multilingual auto-detection (zh/en/ja/ko/yue) fixed at recognizer
 load time; per-request `language` form values are logged and echoed in `verbose_json`
@@ -38,14 +39,19 @@ from __future__ import annotations
 import hashlib
 import hmac
 import io
+import json
 import os
 import re
+import shutil
 import tarfile
+import tempfile
 import threading
 import time
 import traceback
 import urllib.request
 import wave
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -85,6 +91,13 @@ def resolve_cache_dir() -> Path:
     return base / "pi-voice-bridge" / "models"
 
 
+def _is_nonempty_file(path: Path) -> bool:
+    try:
+        return path.is_file() and path.stat().st_size > 0
+    except OSError:
+        return False
+
+
 def ensure_model_downloaded(model_key: str) -> tuple[Path, dict[str, str]]:
     if model_key not in MODEL_SPECS:
         raise ValueError(f"Unsupported LOCAL_ASR_MODEL '{model_key}'. Choose from: {', '.join(MODEL_SPECS)}")
@@ -98,7 +111,7 @@ def ensure_model_downloaded(model_key: str) -> tuple[Path, dict[str, str]]:
     fallback_file = model_dir / spec["fallback_model_file"]
     tokens_file = model_dir / spec["tokens_file"]
 
-    if (model_file.exists() or fallback_file.exists()) and tokens_file.exists():
+    if (_is_nonempty_file(model_file) or _is_nonempty_file(fallback_file)) and _is_nonempty_file(tokens_file):
         return model_dir, spec
 
     url = os.environ.get("LOCAL_ASR_MODEL_URL", "").strip() or spec["url"]
@@ -120,22 +133,48 @@ def ensure_model_downloaded(model_key: str) -> tuple[Path, dict[str, str]]:
         if part_path.exists():
             part_path.unlink(missing_ok=True)
 
-    expected_sha256 = os.environ.get("LOCAL_ASR_MODEL_SHA256", "").strip().lower()
+    digest = hashlib.sha256()
+    with archive_path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    actual_sha256 = digest.hexdigest()
+
+    expected_sha256 = (
+        os.environ.get("LOCAL_ASR_MODEL_SHA256", "").strip().lower()
+        or spec.get("sha256", "").strip().lower()
+    )
     if expected_sha256:
-        digest = hashlib.sha256()
-        with archive_path.open("rb") as fh:
-            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
-                digest.update(chunk)
-        actual_sha256 = digest.hexdigest()
         if not hmac.compare_digest(actual_sha256, expected_sha256):
             archive_path.unlink(missing_ok=True)
             raise RuntimeError(
                 f"Downloaded archive SHA-256 mismatch: expected {expected_sha256}, got {actual_sha256}"
             )
+    else:
+        print(
+            f"[local-asr] Archive SHA-256: {actual_sha256} (set LOCAL_ASR_MODEL_SHA256 to enforce checksum)",
+            flush=True,
+        )
 
-    print(f"[local-asr] Downloaded in {time.perf_counter() - t0:.1f}s. Extracting...", flush=True)
-    _safe_extract_tar_bz2(archive_path, cache_dir)
-    archive_path.unlink(missing_ok=True)
+    print(f"[local-asr] Downloaded in {time.perf_counter() - t0:.1f}s. Extracting atomically...", flush=True)
+    tmp_extract_dir = Path(tempfile.mkdtemp(prefix=f".{spec['dir_name']}.tmp-", dir=cache_dir))
+    try:
+        _safe_extract_tar_bz2(archive_path, tmp_extract_dir)
+        staged_model_dir = tmp_extract_dir / spec["dir_name"]
+        staged_model = staged_model_dir / spec["model_file"]
+        staged_fallback = staged_model_dir / spec["fallback_model_file"]
+        staged_tokens = staged_model_dir / spec["tokens_file"]
+        if not (
+            (_is_nonempty_file(staged_model) or _is_nonempty_file(staged_fallback))
+            and _is_nonempty_file(staged_tokens)
+        ):
+            raise RuntimeError(f"Extracted archive is missing expected model files under {spec['dir_name']}")
+        if model_dir.exists():
+            shutil.rmtree(model_dir)
+        os.replace(staged_model_dir, model_dir)
+    finally:
+        shutil.rmtree(tmp_extract_dir, ignore_errors=True)
+        archive_path.unlink(missing_ok=True)
+
     print(f"[local-asr] Model ready at {model_dir}", flush=True)
     return model_dir, spec
 
@@ -213,16 +252,82 @@ HOST = os.environ.get("LOCAL_ASR_HOST", "127.0.0.1").strip() or "127.0.0.1"
 PORT = int(os.environ.get("LOCAL_ASR_PORT", "8787"))
 API_KEY = os.environ.get("LOCAL_ASR_API_KEY", "").strip()
 MAX_UPLOAD_BYTES = max(1024, int(os.environ.get("LOCAL_ASR_MAX_UPLOAD_BYTES", str(25 * 1024 * 1024))))
+MULTIPART_OVERHEAD_BYTES = 64 * 1024
+LOG_TEXT = os.environ.get("LOCAL_ASR_LOG_TEXT", "").strip().lower() in {"1", "true", "yes"}
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 RECOGNIZER: sherpa_onnx.OfflineRecognizer | None = None
 DECODE_LOCK = threading.Lock()
 
-app = FastAPI(title="pi-voice-bridge local ASR", version="0.1.0")
+
+class _PayloadTooLargeError(Exception):
+    pass
 
 
-@app.on_event("startup")
-def _startup() -> None:
+class UploadSizeLimitMiddleware:
+    """Rejects oversized transcription uploads before multipart parsing spools them to disk."""
+
+    def __init__(self, app: Any, max_body_bytes: int) -> None:
+        self.app = app
+        self.max_body_bytes = max_body_bytes
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http" or scope.get("path") != "/v1/audio/transcriptions":
+            await self.app(scope, receive, send)
+            return
+
+        for header_name, header_val in scope.get("headers", []):
+            if header_name.lower() == b"content-length":
+                try:
+                    content_len = int(header_val.decode("ascii").strip())
+                except (UnicodeDecodeError, ValueError):
+                    content_len = 0
+                if content_len > self.max_body_bytes:
+                    await self._send_413(send)
+                    return
+
+        received = 0
+        response_started = False
+
+        async def limited_receive() -> dict[str, Any]:
+            nonlocal received
+            message = await receive()
+            if message.get("type") == "http.request":
+                body = message.get("body", b"")
+                received += len(body)
+                if received > self.max_body_bytes:
+                    raise _PayloadTooLargeError()
+            return message
+
+        async def tracking_send(message: dict[str, Any]) -> None:
+            nonlocal response_started
+            if message.get("type") == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, limited_receive, tracking_send)
+        except _PayloadTooLargeError:
+            if not response_started:
+                await self._send_413(send)
+
+    async def _send_413(self, send: Any) -> None:
+        payload = json.dumps({"detail": f"Audio upload exceeds {MAX_UPLOAD_BYTES} byte limit"}).encode("utf-8")
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 413,
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(payload)).encode("ascii")),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": payload})
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     global RECOGNIZER
     if HOST.lower() not in LOOPBACK_HOSTS and not API_KEY:
         print(
@@ -230,6 +335,11 @@ def _startup() -> None:
             flush=True,
         )
     RECOGNIZER = load_recognizer(MODEL_KEY, NUM_THREADS)
+    yield
+
+
+app = FastAPI(title="pi-voice-bridge local ASR", version="0.1.0", lifespan=lifespan)
+app.add_middleware(UploadSizeLimitMiddleware, max_body_bytes=MAX_UPLOAD_BYTES + MULTIPART_OVERHEAD_BYTES)
 
 
 @app.get("/health")
@@ -294,8 +404,9 @@ def transcribe(
 
     text = SENSEVOICE_TAG_RE.sub("", raw_text).strip()
     infer_ms = round((time.perf_counter() - t0) * 1000, 1)
+    text_suffix = f" text={text[:60]!r}" if LOG_TEXT else ""
     print(
-        f"[local-asr] model={model} lang={language or 'auto'} audio={audio_ms}ms infer={infer_ms}ms text={text[:60]!r}",
+        f"[local-asr] model={model} lang={language or 'auto'} audio={audio_ms}ms infer={infer_ms}ms chars={len(text)}{text_suffix}",
         flush=True,
     )
 

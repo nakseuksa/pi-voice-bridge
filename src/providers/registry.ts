@@ -2,6 +2,7 @@ import {
   BUILTIN_ENDPOINTS,
   resolveEndpointUrl,
   resolveLocalEndpointUrl,
+  resolveOptionalEndpointUrl,
   type AudioProviderId,
   type SummarizerProviderId,
   type VoiceSettings,
@@ -105,11 +106,20 @@ function buildDashScopeConfig(
   const resolved = resolveEndpointUrl(envUrl, settingUrl, builtinUrl, `${id} baseUrl`);
   if (resolved.diagnostic) warnings.push(resolved.diagnostic);
 
+  const envChatUrl =
+    id === 'dashscope' ? env.DASHSCOPE_CHAT_BASE_URL : env.QWEN_TOKEN_PLAN_CHAT_BASE_URL;
+  const settingChatUrl =
+    id === 'dashscope'
+      ? settings.endpoints.dashscopeChatBaseUrl
+      : settings.endpoints.qwenTokenPlanChatBaseUrl;
+  const resolvedChat = resolveOptionalEndpointUrl(envChatUrl, settingChatUrl, `${id} chatBaseUrl`);
+  if (resolvedChat.diagnostic) warnings.push(resolvedChat.diagnostic);
+
   return {
     id,
     apiKey,
     baseUrl: resolved.url,
-    chatBaseUrl: settings.endpoints.qwenChatBaseUrl,
+    chatBaseUrl: resolvedChat.url,
     asrModel: settings.asr.model,
     asrTimeoutMs: settings.asr.timeoutMs,
     summarizerModel: settings.summarizer.model,

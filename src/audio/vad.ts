@@ -32,23 +32,51 @@ interface FluidVadInstance {
  * Lazy-loaded Silero VAD v6 engine backed by @fluidinference/fluidvad (pure WASM).
  * Never loaded until init() is called (i.e. only when entering VAD mode).
  */
-export function createFluidVadEngine(options?: { readonly threshold?: number }): VadEngine {
+export function createFluidVadEngine(options?: {
+  readonly threshold?: number;
+  readonly createVadImpl?: (config: {
+    readonly threshold: number;
+    readonly negativeThreshold: number;
+    readonly minSpeechDuration: number;
+    readonly minSilenceDuration: number;
+    readonly speechPadding: number;
+  }) => Promise<FluidVadInstance>;
+}): VadEngine {
   let instance: FluidVadInstance | null = null;
+  let initPromise: Promise<void> | null = null;
   let disposed = false;
 
   return {
     async init() {
       if (instance || disposed) return;
-      const mod = await import('@fluidinference/fluidvad');
-      const threshold = options?.threshold ?? 0.5;
-      const negativeThreshold = Math.max(0.05, Math.min(threshold - 0.05, threshold - 0.15));
-      instance = await mod.createVad({
-        threshold,
-        negativeThreshold,
-        minSpeechDuration: 0,
-        minSilenceDuration: 0.1,
-        speechPadding: 0,
+      if (initPromise) return initPromise;
+      const task = (async () => {
+        const threshold = options?.threshold ?? 0.5;
+        const negativeThreshold = Math.max(0.05, Math.min(threshold - 0.05, threshold - 0.15));
+        const createVad =
+          options?.createVadImpl ??
+          (async (cfg) => {
+            const mod = await import('@fluidinference/fluidvad');
+            return mod.createVad(cfg);
+          });
+        if (disposed) return;
+        const created = await createVad({
+          threshold,
+          negativeThreshold,
+          minSpeechDuration: 0,
+          minSilenceDuration: 0.1,
+          speechPadding: 0,
+        });
+        if (disposed || instance) {
+          created.free();
+          return;
+        }
+        instance = created;
+      })();
+      initPromise = task.finally(() => {
+        if (initPromise === task) initPromise = null;
       });
+      return initPromise;
     },
     async scoreFrame(pcm16Frame: Uint8Array): Promise<number> {
       if (disposed || !instance) {
@@ -128,6 +156,7 @@ export class SerialVadQueue {
   private readonly onError?: (err: unknown) => void;
   private readonly queue: Uint8Array[] = [];
   private processing = false;
+  private drainPromise: Promise<void> | null = null;
   private closed = false;
   private totalDropped = 0;
 
@@ -156,7 +185,7 @@ export class SerialVadQueue {
     }
     this.queue.push(frame);
     if (!this.processing) {
-      void this.drain();
+      this.drainPromise = this.drain();
     }
   }
 
@@ -171,8 +200,8 @@ export class SerialVadQueue {
   async discardAndClose(): Promise<void> {
     this.closed = true;
     this.queue.length = 0;
-    while (this.processing) {
-      await new Promise((resolve) => setTimeout(resolve, 5));
+    if (this.drainPromise) {
+      await this.drainPromise;
     }
   }
 
@@ -190,6 +219,7 @@ export class SerialVadQueue {
       }
     } finally {
       this.processing = false;
+      this.drainPromise = null;
     }
   }
 }

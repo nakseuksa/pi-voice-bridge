@@ -45,9 +45,14 @@ describe('createFfmpegMedia subprocess lifecycle', () => {
 
     assert.ok(frames.length >= 1);
     assert.ok(frames.every((f) => f.byteLength === CAPTURE_FRAME_BYTES));
-    if (tail) {
-      assert.equal(tail.byteLength % 2, 0);
-    }
+    assert.ok(tail !== null && tail.byteLength > 0);
+    assert.equal(tail.byteLength % 2, 0);
+    // M-2: Verify tail includes the 0x42 bytes flushed by fake-ffmpeg AFTER SIGINT
+    const marker = Buffer.alloc(64, 0x42);
+    assert.ok(
+      Buffer.from(tail).includes(marker),
+      `Expected SIGINT-flushed 0x42 marker in stopCapture tail (${String(tail.byteLength)} bytes)`,
+    );
     await media.close();
   });
 
@@ -69,6 +74,10 @@ describe('createFfmpegMedia subprocess lifecycle', () => {
 
       assert.ok(turnFrames.length >= 1, `Turn ${String(turn)} captured zero frames`);
       assert.ok(tail !== null && tail.byteLength > 0, `Turn ${String(turn)} returned empty tail`);
+      assert.ok(
+        Buffer.from(tail).includes(Buffer.alloc(64, 0x42)),
+        `Turn ${String(turn)} tail missing SIGINT-flushed bytes`,
+      );
     }
 
     assert.deepEqual(errors, []);
