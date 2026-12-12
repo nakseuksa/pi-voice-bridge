@@ -183,6 +183,59 @@ describe('DashScope & Qwen Token Plan providers', () => {
     for await (const c of downloaded.chunks) out.push(Buffer.from(c));
     assert.deepEqual([...Buffer.concat(out)], [9, 8, 7]);
   });
+
+  it('falls back to preset voice on qwen-token-plan when voice is null/empty, but omits it on dashscope', async () => {
+    const capturedBodies: Record<string, unknown>[] = [];
+    const makeTts = (id: 'dashscope' | 'qwen-token-plan') =>
+      createDashScopeTtsProvider({
+        id,
+        apiKey: id === 'dashscope' ? 'sk-test-key' : 'sk-sp-test-key',
+        baseUrl:
+          id === 'dashscope'
+            ? 'https://dashscope.aliyuncs.com'
+            : 'https://token-plan.maas.qianwenaiapi.com',
+        asrModel: 'qwen-audio-3.0-asr-flash',
+        asrTimeoutMs: 5000,
+        summarizerModel: 'qwen-flash',
+        summarizerTimeoutMs: 5000,
+        summarizerMaxTokens: 220,
+        ttsModel: 'qwen-audio-3.0-tts-plus',
+        ttsStreaming: false,
+        ttsTimeoutMs: 5000,
+        fetchImpl: async (_url, init) => {
+          capturedBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+          return new Response(new Uint8Array([1, 2, 3]), {
+            status: 200,
+            headers: { 'Content-Type': 'audio/mpeg' },
+          });
+        },
+      });
+
+    const tokenPlan = makeTts('qwen-token-plan');
+    for (const voice of [null, '', '   '] as const) {
+      const stream = await tokenPlan.synthesize({ text: '测试', voice, format: 'mp3' });
+      for await (const _chunk of stream.chunks) { /* drain */ }
+      const input = capturedBodies.at(-1)?.input as Record<string, unknown>;
+      assert.equal(input.voice, PROVIDER_PRESETS['qwen-token-plan'].ttsVoice);
+      assert.equal(input.voice, 'longanlingxin');
+    }
+
+    // Voice property absent entirely also triggers the fallback.
+    const absent = await tokenPlan.synthesize({ text: '测试', format: 'mp3' });
+    for await (const _chunk of absent.chunks) { /* drain */ }
+    assert.equal((capturedBodies.at(-1)?.input as Record<string, unknown>).voice, 'longanlingxin');
+
+    // Explicit voice still wins over the preset fallback.
+    const explicit = await tokenPlan.synthesize({ text: '测试', voice: 'longanhuan_v3.1', format: 'mp3' });
+    for await (const _chunk of explicit.chunks) { /* drain */ }
+    assert.equal((capturedBodies.at(-1)?.input as Record<string, unknown>).voice, 'longanhuan_v3.1');
+
+    // Plain dashscope keeps the omit-when-unset behavior.
+    const dashscope = makeTts('dashscope');
+    const omitted = await dashscope.synthesize({ text: '测试', voice: null, format: 'mp3' });
+    for await (const _chunk of omitted.chunks) { /* drain */ }
+    assert.equal('voice' in (capturedBodies.at(-1)?.input as Record<string, unknown>), false);
+  });
 });
 
 describe('OpenRouter providers (grounded in EXP-1)', () => {

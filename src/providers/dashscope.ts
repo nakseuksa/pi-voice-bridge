@@ -1,5 +1,5 @@
 import { buildSummarySystemPrompt } from '../config/prompts.ts';
-import type { AudioFormat } from '../config/settings.ts';
+import { PROVIDER_PRESETS, type AudioFormat } from '../config/settings.ts';
 import {
   ProviderError,
   classifyHttpError,
@@ -558,8 +558,18 @@ export function createDashScopeTtsProvider(config: DashScopeClientConfig): TtsPr
         text: request.text,
         format: request.format,
       };
-      if (request.voice && request.voice.trim().length > 0) {
-        inputPayload.voice = request.voice.trim();
+      // qwen-token-plan rejects requests without an explicit voice (HTTP 400
+      // InvalidParameter "Request voice is invalid!"), so fall back to the
+      // provider preset when the user leaves voice unset (null/empty).
+      const trimmedVoice = request.voice?.trim() ?? '';
+      const effectiveVoice =
+        trimmedVoice.length > 0
+          ? trimmedVoice
+          : config.id === 'qwen-token-plan'
+            ? PROVIDER_PRESETS['qwen-token-plan'].ttsVoice
+            : '';
+      if (effectiveVoice.length > 0) {
+        inputPayload.voice = effectiveVoice;
       }
       if (request.speed !== undefined) {
         inputPayload.speech_rate = request.speed;
